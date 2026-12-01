@@ -1,7 +1,7 @@
 import re
 import secrets
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, load_only, selectinload
@@ -13,10 +13,10 @@ from app.models.lobby import Lobby, LobbyPlayer
 from app.models.lobby_auction import LobbyAuctionBid, LobbyAuctionLot
 from app.models.lobby_round import LobbyRound, LobbyWordSubmission
 from app.schemas.lobby import (
-    CreateLobbyRequest, LobbyAuctionDto, LobbyBuildingDto, LobbyPlayerDto, LobbyResultsDto,
+    AuctionLotDto, CreateLobbyRequest, LobbyAuctionDto, LobbyBuildingDto, LobbyPlayerDto, LobbyResultsDto,
     LobbyRoom, LobbySettings, LobbySummary, LotResult,
 )
-from app.services.lobby_auction import latest_lot
+from app.services.lobby_auction import minimum_bid
 from app.services.lobby_rounds import (
     advance_due, complete_building, current_round, db_now, inventory, restore_round,
     start_round, validate_words,
@@ -134,22 +134,18 @@ async def list_lobbies(session: AsyncSession, actor: LobbyIdentity) -> list[Lobb
 
 async def read_room(session: AsyncSession, actor: LobbyIdentity, code: str) -> LobbyRoom:
     own_player_id = select(LobbyPlayer.id).where(LobbyPlayer.actor_key == actor.key).scalar_subquery()
-    latest_lot_id = (
-        select(LobbyAuctionLot.id)
-        .where(LobbyAuctionLot.lobby_id == Lobby.id, LobbyAuctionLot.round_number == Lobby.current_round)
-        .order_by(LobbyAuctionLot.number.desc())
-        .limit(1)
-        .correlate(Lobby)
-        .scalar_subquery()
-    )
-    rows = await session.execute(
+    result = await session.execute(
         select(
             Lobby, LobbyRound, LobbyAuctionLot, LobbyAuctionBid.amount,
             LobbyWordSubmission, func.statement_timestamp(),
         )
         .outerjoin(LobbyRound, and_(LobbyRound.lobby_id == Lobby.id, LobbyRound.number == Lobby.current_round))
-        .outerjoin(LobbyAuctionLot, and_(Lobby.status == GameStatus.AUCTION, LobbyAuctionLot.id == latest_lot_id))
+        .outerjoin(LobbyAuctionLot, and_(
+            Lobby.status.in_([GameStatus.AUCTION, GameStatus.BUILDING]),
+            LobbyAuctionLot.lobby_id == Lobby.id, LobbyAuctionLot.round_number == Lobby.current_round,
+        ))
         .outerjoin(LobbyAuctionBid, and_(
+            Lobby.status == GameStatus.AUCTION, LobbyAuctionLot.closed_at.is_(None),
             LobbyAuctionBid.lot_id == LobbyAuctionLot.id, LobbyAuctionBid.player_id == own_player_id,
         ))
         .outerjoin(LobbyWordSubmission, and_(
@@ -158,13 +154,14 @@ async def read_room(session: AsyncSession, actor: LobbyIdentity, code: str) -> L
             LobbyWordSubmission.player_id == own_player_id,
         ))
         .where(Lobby.code == normalize_code(code))
+        .order_by(LobbyAuctionLot.number)
         .options(joinedload(Lobby.players))
         .execution_options(populate_existing=True)
     )
-    row = rows.unique().one_or_none()
-    if row is None:
+    rows = result.unique().all()
+    if not rows:
         raise ServiceError("Лобби не найдено", 404)
-    lobby, round_, lot, my_bid, submission, server_time = row
+    lobby, round_, _, _, submission, server_time = rows[0]
     room = room_view(lobby, lobby.players, actor)
 
     if round_ is None:
@@ -175,28 +172,34 @@ async def read_room(session: AsyncSession, actor: LobbyIdentity, code: str) -> L
         )
         return room
 
-    closed = select(LobbyAuctionLot).where(
-        LobbyAuctionLot.lobby_id == lobby.id, LobbyAuctionLot.round_number == round_.number,
-        LobbyAuctionLot.closed_at.is_not(None),
-    )
-    if lot is not None:
-        closed = closed.where(LobbyAuctionLot.number < lot.number)
-    closed_lots = await session.scalars(closed.order_by(LobbyAuctionLot.number))
+    lots = [(lot, my_bid) for _, _, lot, my_bid, _, _ in rows if lot is not None]
     names = {player.id: player.nick for player in lobby.players}
     history = [
         LotResult(
             number=item.number, letter=item.letter, winner_player_id=item.winner_player_id,
             winner_nick=names.get(item.winner_player_id), winning_amount=item.winning_amount,
         )
-        for item in closed_lots
+        for item, _ in lots if item.closed_at is not None
     ]
-    letters = [item.letter for item in history if item.winner_player_id == room.my_player_id]
-    if lot is not None:
+    if lobby.status == GameStatus.AUCTION and round_.phase_ends_at is not None:
+        reserved = sum(my_bid or 0 for _, my_bid in lots)
+        member = require_player(lobby.players, actor)
         room.auction = LobbyAuctionDto(
-            id=lot.id, number=lot.number, lot_count=len(round_.letters), letter=lot.letter,
-            ends_at=lot.ends_at, server_time=server_time, my_bid=my_bid, my_letters=letters, closed_lots=history,
+            ends_at=round_.phase_ends_at,
+            server_time=server_time,
+            lots=[
+                AuctionLotDto(
+                    id=lot.id, number=lot.number, letter=lot.letter, min_bid=minimum_bid(lot.letter),
+                    my_bid=my_bid, closed=lot.closed_at is not None,
+                )
+                for lot, my_bid in lots
+            ],
+            available_coins=member.balance - reserved,
+            reserved_coins=reserved,
+            closed_lots=history,
         )
     elif lobby.status == GameStatus.BUILDING:
+        letters = [item.letter for item in history if item.winner_player_id == room.my_player_id]
         room.building = LobbyBuildingDto(
             ends_at=round_.phase_ends_at, server_time=server_time, letters=letters,
             word_bank=lobby.words, submitted_words=submission.words if submission else None, closed_lots=history,
@@ -294,30 +297,50 @@ async def start_game(session: AsyncSession, actor: LobbyIdentity, code: str) -> 
     return await read_room(session, actor, code)
 
 
-async def submit_bid(
-    session: AsyncSession, actor: LobbyIdentity, code: str, lot_id: int, amount: int
+async def change_bid(
+    session: AsyncSession, actor: LobbyIdentity, code: str, lot_id: int, amount: int | None
 ) -> LobbyRoom:
     lobby, players = await locked_room(session, code)
     player = require_player(players, actor)
     if lobby.status != GameStatus.AUCTION:
         raise ServiceError("Ставку можно сделать во время аукциона")
-    lot = await latest_lot(session, lobby)
     round_ = await current_round(session, lobby)
-    if lot is None or round_ is None or lot.id != lot_id:
-        raise ServiceError("Этот лот уже недоступен")
+    if round_ is None or round_.phase_ends_at is None:
+        raise ServiceError("Обновите состояние лобби")
     now = await db_now(session)
-    if lot.closed_at is not None or lot.ends_at <= now:
-        if await advance_due(session, lobby, round_, now):
-            await session.commit()
+    if round_.phase_ends_at <= now:
+        await advance_due(session, lobby, round_, now)
+        await session.commit()
         raise ServiceError("Приём ставок завершён")
-    if not 1 <= amount <= player.balance:
-        raise ServiceError("Ставка должна быть в пределах доступного баланса", 400)
+    lot = await session.get(LobbyAuctionLot, lot_id)
+    if lot is None or lot.lobby_id != lobby.id or lot.round_number != round_.number or lot.closed_at is not None:
+        raise ServiceError("Этот лот уже недоступен")
 
-    await session.execute(
-        insert(LobbyAuctionBid).values(lot_id=lot.id, player_id=player.id, amount=amount)
-        .on_conflict_do_update(index_elements=[LobbyAuctionBid.lot_id, LobbyAuctionBid.player_id],
-                               set_={"amount": amount})
-    )
+    if amount is None:
+        await session.execute(delete(LobbyAuctionBid).where(
+            LobbyAuctionBid.lot_id == lot.id, LobbyAuctionBid.player_id == player.id,
+        ))
+    else:
+        minimum = minimum_bid(lot.letter)
+        if amount < minimum:
+            raise ServiceError(f"Минимальная ставка для этой буквы: {minimum}", 400)
+        reserved_elsewhere = await session.scalar(
+            select(func.coalesce(func.sum(LobbyAuctionBid.amount), 0))
+            .join(LobbyAuctionLot, LobbyAuctionLot.id == LobbyAuctionBid.lot_id)
+            .where(
+                LobbyAuctionBid.player_id == player.id, LobbyAuctionBid.lot_id != lot.id,
+                LobbyAuctionLot.lobby_id == lobby.id, LobbyAuctionLot.round_number == round_.number,
+                LobbyAuctionLot.closed_at.is_(None),
+            )
+        )
+        if reserved_elsewhere + amount > player.balance:
+            raise ServiceError("На эту ставку не хватает свободных монет", 400)
+        await session.execute(
+            insert(LobbyAuctionBid).values(lot_id=lot.id, player_id=player.id, amount=amount)
+            .on_conflict_do_update(
+                index_elements=[LobbyAuctionBid.lot_id, LobbyAuctionBid.player_id], set_={"amount": amount},
+            )
+        )
     await session.commit()
     return await read_room(session, actor, code)
 

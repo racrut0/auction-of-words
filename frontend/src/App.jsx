@@ -37,6 +37,10 @@ export default function App() {
     return ["rules", "connection", "profile"].includes(p) ? p : null;
   });
   const currentPage = page === "profile" && !user ? null : page;
+  const isAuthScreen = !currentPage && !user;
+  const mainClass = currentPage === "profile" ? "profile-main"
+    : isAuthScreen ? "auth-main auth-illustrated"
+    : !currentPage ? "app-main" : "auth-main";
 
   const openPage = (nextPage) => {
     const url = new URL(window.location.href);
@@ -94,16 +98,16 @@ export default function App() {
           </div>
         )}
       </header>
-      <main className={currentPage === "profile" ? "profile-main" : user && !currentPage ? "app-main" : "auth-main"}>
+      <main className={mainClass}>
         {currentPage === "rules" && <RulesPage onClose={() => openPage(null)} />}
         {currentPage === "connection" && <ConnectionLostPage onBack={backToLobby} />}
         {currentPage === "profile" && user && (
           <ProfilePage user={user} onSessionExpired={logout} onBack={backToLobby} />
         )}
-        {!currentPage && !user && screen === "login" && (
+        {isAuthScreen && screen === "login" && (
           <LoginPage onLogin={enter} goRegister={() => setScreen("register")} />
         )}
-        {!currentPage && !user && screen === "register" && (
+        {isAuthScreen && screen === "register" && (
           <RegisterPage onRegister={enter} goLogin={() => setScreen("login")} />
         )}
         {!currentPage && user && <LobbyApp user={user} onSessionExpired={logout} />}

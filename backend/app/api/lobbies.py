@@ -42,7 +42,12 @@ async def start_game(code: str, session: DbSession, actor: LobbyActor) -> LobbyR
 
 @router.put("/{code}/auction/bid")
 async def submit_bid(code: str, request: BidRequest, session: DbSession, actor: LobbyActor) -> LobbyRoom:
-    return await lobbies.submit_bid(session, actor, code, request.lot_id, request.amount)
+    return await lobbies.change_bid(session, actor, code, request.lot_id, request.amount)
+
+
+@router.delete("/{code}/auction/bid/{lot_id}")
+async def cancel_bid(code: str, lot_id: int, session: DbSession, actor: LobbyActor) -> LobbyRoom:
+    return await lobbies.change_bid(session, actor, code, lot_id, None)
 
 
 @router.post("/{code}/words")

@@ -26,15 +26,17 @@ export default function LobbyRoomPage({ token, query, onBack }) {
   }, [copied]);
 
   async function act(action, leave = false) {
-    if (pending) return;
+    if (pending) return false;
     setPending(true);
     setError("");
     try {
       const result = await action();
       if (leave) onBack();
       else query.refresh(result);
+      return true;
     } catch (e) {
       setError(e.message);
+      return false;
     } finally {
       setPending(false);
     }
@@ -65,7 +67,7 @@ export default function LobbyRoomPage({ token, query, onBack }) {
 
   const isCreator = lobby.creatorId === player.id;
   const waiting = lobby.status === "LOBBY";
-  const auction = lobby.auction?.closedLots ? lobby.auction : null;
+  const auction = lobby.auction?.lots ? lobby.auction : null;
   const activePlayers = lobby.players.filter((item) => !item.left);
   const readyCount = activePlayers.filter((item) => item.ready).length;
   const allReady = readyCount === activePlayers.length;
@@ -73,8 +75,9 @@ export default function LobbyRoomPage({ token, query, onBack }) {
   const currentStep = lobby.status === "FINISHED" ? "ROUND_RESULTS" : lobby.status;
 
   return (
-    <section className="lobby-page" aria-labelledby="room-title">
-      <div className="page-heading room-heading"><h1 id="room-title">Лобби {lobby.code}</h1>
+    <section className={waiting ? "lobby-page" : "lobby-page game-page"} aria-labelledby="room-title">
+      <div className="page-heading room-heading">
+        <h1 id="room-title">Лобби {lobby.code}</h1>
         <p>{waiting
           ? `${activePlayers.length} из ${lobby.settings.maxPlayers} мест занято`
           : `Раунд ${lobby.currentRound} из ${lobby.settings.rounds}`}</p></div>
@@ -82,17 +85,19 @@ export default function LobbyRoomPage({ token, query, onBack }) {
         {STEPS.map(([status, label]) => <li key={status} className={status === currentStep ? "current" : ""}
           aria-current={status === currentStep ? "step" : undefined}>{label}</li>)}
       </ol>
+      {auction && <AuctionPanel key={lobby.currentRound} auction={auction} pending={pending} error={error}
+        onBid={(lotId, amount) => act(() => lobbyService.bid(lobby.code, token, lotId, amount))}
+        onCancel={(lotId) => act(() => lobbyService.cancelBid(lobby.code, token, lotId))}
+        onBack={onBack} />}
       <div className="room-grid">
         <div className="room-main">
-          {auction && <AuctionPanel key={auction.id} auction={auction} balance={player.balance} pending={pending}
-            onBid={(amount) => act(() => lobbyService.bid(lobby.code, token, auction.id, amount))} />}
           {lobby.building && <WordBuildingPanel key={lobby.currentRound} building={lobby.building} pending={pending}
             onSubmit={(words) => act(() => lobbyService.submitWords(lobby.code, token, lobby.currentRound, words))} />}
           {lobby.results && <RoundResultsPanel key={lobby.currentRound} results={lobby.results}
             playerId={player.id} finished={lobby.status === "FINISHED"} pending={pending}
             onNext={isCreator && lobby.status === "ROUND_RESULTS"
               ? () => act(() => lobbyService.nextRound(lobby.code, token, lobby.currentRound)) : undefined} />}
-          {error && <p className="form-error" role="alert">{error}</p>}
+          {!auction && error && <p className="form-error" role="alert">{error}</p>}
           <section className="panel players-panel" aria-labelledby="players-title"><h2 id="players-title">Игроки</h2>
             <table className="data-table players-table"><thead><tr><th>Имя</th><th>Роль</th><th>{waiting ? "Состояние" : "Баланс"}</th><th><span className="visually-hidden">Действия</span></th></tr></thead>
               <tbody>{lobby.players.map((item) => <tr key={item.id}>
@@ -131,7 +136,8 @@ export default function LobbyRoomPage({ token, query, onBack }) {
           {query.error && <p className="form-error" role="alert">{query.error.message}{" "}
             <button className="link" onClick={() => query.refresh()}>Обновить</button>
           </p>}
-          <div className="page-footer-actions"><button className="btn btn-soft" type="button" onClick={onBack}>Вернуться в лобби</button>
+          <div className="page-footer-actions">
+            {!auction && <button className="btn btn-soft" type="button" onClick={onBack}>Вернуться в лобби</button>}
             <button className="btn btn-danger leave-lobby" type="button" disabled={pending}
               onClick={() => act(() => lobbyService.leave(lobby.code, token), true)}>Выйти из партии</button></div>
         </div>

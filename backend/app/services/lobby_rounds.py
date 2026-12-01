@@ -4,7 +4,7 @@ import random
 from collections import Counter
 from datetime import datetime, timedelta
 
-from sqlalchemy import and_, exists, func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,7 +16,7 @@ from app.models.lobby import Lobby, LobbyPlayer
 from app.models.lobby_auction import LobbyAuctionLot
 from app.models.lobby_round import LobbyRound, LobbyWordSubmission
 from app.schemas.lobby import LobbyResultsDto, PlayerRoundResult, ScoredWord
-from app.services.lobby_auction import close_lot, latest_lot, open_lot
+from app.services.lobby_auction import close_auction, open_auction, round_lots
 
 
 logger = logging.getLogger(__name__)
@@ -49,7 +49,7 @@ def start_round(session: AsyncSession, lobby: Lobby, number: int, now: datetime)
     session.add(round_)
     lobby.current_round = number
     lobby.status = GameStatus.AUCTION
-    open_lot(session, round_, 1, now)
+    open_auction(session, round_, now)
 
 
 async def current_round(session: AsyncSession, lobby: Lobby) -> LobbyRound | None:
@@ -57,17 +57,17 @@ async def current_round(session: AsyncSession, lobby: Lobby) -> LobbyRound | Non
 
 
 async def restore_round(session: AsyncSession, lobby: Lobby) -> None:
-    if await current_round(session, lobby) is not None:
+    round_ = await current_round(session, lobby)
+    if round_ is not None and round_.phase_ends_at is not None:
         return
-    now = await db_now(session)
-    lot = await latest_lot(session, lobby)
-    if lot is None:
-        start_round(session, lobby, lobby.current_round, now)
-        return
-    round_ = LobbyRound(lobby_id=lobby.id, number=lobby.current_round, letters=round_letters(lobby.words, lot.letter))
-    session.add(round_)
-    if lot.closed_at is not None:
-        open_lot(session, round_, 2, now)
+    lots = await round_lots(session, lobby.id, lobby.current_round)
+    if round_ is None:
+        first_letter = lots[0].letter if lots else None
+        round_ = LobbyRound(
+            lobby_id=lobby.id, number=lobby.current_round, letters=round_letters(lobby.words, first_letter)
+        )
+        session.add(round_)
+    open_auction(session, round_, await db_now(session), lots)
 
 
 async def inventory(session: AsyncSession, round_: LobbyRound) -> dict[int, list[str]]:
@@ -155,19 +155,16 @@ async def complete_building(
 async def advance_due(
     session: AsyncSession, lobby: Lobby, round_: LobbyRound, now: datetime
 ) -> bool:
-    if lobby.status == GameStatus.AUCTION:
-        lot = await latest_lot(session, lobby)
-        if lot is None or lot.closed_at is not None or now < lot.ends_at:
-            return False
-        await close_lot(session, lot, now)
-        if lot.number < len(round_.letters):
-            open_lot(session, round_, lot.number + 1, now)
-        else:
-            lobby.status = GameStatus.BUILDING
-            round_.phase_ends_at = now + timedelta(seconds=settings.game_build_timeout_seconds)
+    if lobby.status == GameStatus.AUCTION and round_.phase_ends_at is None:
+        await restore_round(session, lobby)
         return True
     if round_.phase_ends_at is None or now < round_.phase_ends_at:
         return False
+    if lobby.status == GameStatus.AUCTION:
+        await close_auction(session, round_, now)
+        lobby.status = GameStatus.BUILDING
+        round_.phase_ends_at = now + timedelta(seconds=settings.game_build_timeout_seconds)
+        return True
     if lobby.status == GameStatus.BUILDING:
         return await complete_building(session, lobby, round_, now)
     if lobby.status == GameStatus.ROUND_RESULTS:
@@ -179,19 +176,13 @@ async def advance_due(
 async def advance_next_due_round() -> bool:
     async with SessionLocal.begin() as session:
         now = func.statement_timestamp()
-        lot_due = exists().where(
-            LobbyAuctionLot.lobby_id == Lobby.id,
-            LobbyAuctionLot.round_number == Lobby.current_round,
-            LobbyAuctionLot.closed_at.is_(None),
-            LobbyAuctionLot.ends_at <= now,
-        )
         result = await session.execute(
             select(Lobby, LobbyRound)
             .join(LobbyRound, and_(LobbyRound.lobby_id == Lobby.id, LobbyRound.number == Lobby.current_round))
             .where(or_(
-                and_(Lobby.status == GameStatus.AUCTION, lot_due),
+                and_(Lobby.status == GameStatus.AUCTION, LobbyRound.phase_ends_at.is_(None)),
                 and_(
-                    Lobby.status.in_([GameStatus.BUILDING, GameStatus.ROUND_RESULTS]),
+                    Lobby.status.in_([GameStatus.AUCTION, GameStatus.BUILDING, GameStatus.ROUND_RESULTS]),
                     LobbyRound.phase_ends_at <= now,
                 ),
             ))

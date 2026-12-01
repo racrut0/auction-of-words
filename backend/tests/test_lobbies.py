@@ -4,6 +4,7 @@ from sqlalchemy import delete, func, update
 
 from app.config import settings
 from app.database import SessionLocal
+from app.models.lobby import LobbyPlayer
 from app.models.lobby_auction import LobbyAuctionLot
 from app.models.lobby_round import LobbyRound
 from app.services.lobby_rounds import advance_next_due_round
@@ -159,18 +160,15 @@ async def start_auction(client, **options):
         response.raise_for_status()
     started = await client.post(f"{url}/start", headers=host)
     started.raise_for_status()
-    return url, host, player, started.json()["auction"]
-
-
-async def expire_lot(lot_id):
-    async with SessionLocal.begin() as session:
-        await session.execute(
-            update(LobbyAuctionLot).where(LobbyAuctionLot.id == lot_id).values(ends_at=func.clock_timestamp())
-        )
+    return url, host, player, started.json()
 
 
 async def bid(client, url, headers, lot_id, amount):
     return await client.put(f"{url}/auction/bid", headers=headers, json={"lotId": lot_id, "amount": amount})
+
+
+async def cancel_bid(client, url, headers, lot_id):
+    return await client.delete(f"{url}/auction/bid/{lot_id}", headers=headers)
 
 
 async def submit(client, url, headers, words, round_number=1):
@@ -185,77 +183,140 @@ async def expire_stage(room):
 
 
 async def test_auction_keeps_bids_private_and_charges_winner_once(client):
-    url, host, player, lot = await start_auction(client)
+    url, host, player, room = await start_auction(client)
+    lots = room["auction"]["lots"]
+    lot, second = lots[:2]
     assert lot["letter"] == "К" and lot["number"] == 1 and lot["myBid"] is None
-    assert lot["lotCount"] == settings.game_letters_per_auction
+    assert len(lots) == settings.game_letters_per_auction and all(not item["closed"] for item in lots)
     outsider = await guest(client, "Ёж")
     assert (await bid(client, url, outsider, lot["id"], 50)).status_code == 403
+    assert (await cancel_bid(client, url, outsider, lot["id"])).status_code == 403
     assert (await bid(client, url, host, lot["id"], 101)).status_code == 400
     assert (await bid(client, url, host, lot["id"], 0)).status_code == 422
 
     for amount in (35, 30):
         saved = await bid(client, url, host, lot["id"], amount)
         saved.raise_for_status()
-        assert saved.json()["auction"]["myBid"] == amount
+        assert saved.json()["auction"]["lots"][0]["myBid"] == amount
+    held = (await bid(client, url, host, second["id"], 70)).raise_for_status().json()["auction"]
+    assert (held["availableCoins"], held["reservedCoins"]) == (0, 100)
+    assert (await bid(client, url, host, lot["id"], 31)).status_code == 400
+    released = (await cancel_bid(client, url, host, second["id"])).raise_for_status().json()["auction"]
+    assert (released["availableCoins"], released["reservedCoins"]) == (70, 30)
+    assert released["lots"][1]["myBid"] is None
+
+    (await bid(client, url, host, second["id"], 50)).raise_for_status()
+    (await cancel_bid(client, url, player, second["id"])).raise_for_status()
     current = (await client.get(url, headers=player)).json()
-    assert current["auction"]["myBid"] is None
-    saved = (await bid(client, url, player, lot["id"], 40)).json()
-    assert saved["auction"]["myBid"] == 40
+    assert all(item["myBid"] is None for item in current["auction"]["lots"])
+    saved = (await bid(client, url, player, lot["id"], 40)).raise_for_status().json()
+    assert saved["auction"]["lots"][0]["myBid"] == 40
     assert saved["auction"]["closedLots"] == []
     assert [entry["balance"] for entry in saved["players"]] == [100, 100]
 
-    await expire_lot(lot["id"])
+    await expire_stage(room)
     workers = await asyncio.gather(advance_next_due_round(), advance_next_due_round(), advance_next_due_round())
     assert workers.count(True) == 1
     assert (await bid(client, url, host, lot["id"], 99)).status_code == 409
-    for headers, letters in ((host, []), (player, ["К"])):
+    assert (await cancel_bid(client, url, host, second["id"])).status_code == 409
+    for headers, letters in ((host, ["О"]), (player, ["К"])):
         current = (await client.get(url, headers=headers)).json()
-        result = current["auction"]
-        assert result["number"] == 2 and result["myBid"] is None
-        previous = result["closedLots"][-1]
-        assert previous["winningAmount"] == 40 and previous["winnerNick"] == "Кот"
-        assert result["myLetters"] == letters
-        assert [entry["balance"] for entry in current["players"]] == [100, 60]
+        assert current["status"] == "BUILDING" and current["auction"] is None
+        result = current["building"]
+        assert len(result["closedLots"]) == len(lots)
+        assert result["closedLots"][0]["winningAmount"] == 40 and result["closedLots"][0]["winnerNick"] == "Кот"
+        assert result["closedLots"][1]["winningAmount"] == 50 and result["closedLots"][1]["winnerNick"] == "Лис"
+        assert result["letters"] == letters
+        assert [entry["balance"] for entry in current["players"]] == [50, 60]
+
+
+async def test_simultaneous_bids_cannot_exceed_shared_balance(client):
+    url, host, _, room = await start_auction(client)
+    first, second = room["auction"]["lots"][:2]
+    results = await asyncio.gather(
+        bid(client, url, host, first["id"], 60),
+        bid(client, url, host, second["id"], 60),
+    )
+    assert sorted(result.status_code for result in results) == [200, 400]
+    room = (await client.get(url, headers=host)).raise_for_status().json()
+    assert room["auction"]["reservedCoins"] == 60
+    assert room["auction"]["availableCoins"] == 40
+
+
+async def test_rare_letter_minimum_is_enforced(client):
+    url, host, _, room = await start_auction(client, words=["ЩА"])
+    rare, common = room["auction"]["lots"][:2]
+    assert (rare["letter"], rare["minBid"], common["minBid"]) == ("Щ", 10, 5)
+    assert (await bid(client, url, host, rare["id"], 9)).status_code == 400
+    assert (await bid(client, url, host, rare["id"], 10)).status_code == 200
+    assert (await bid(client, url, host, common["id"], 5)).status_code == 200
 
 
 async def test_tied_bids_use_turn_order_and_late_bid_is_rejected(client):
-    url, host, player, lot = await start_auction(client)
+    url, host, player, room = await start_auction(client)
+    lot = room["auction"]["lots"][0]
     for headers in (player, host):
         (await bid(client, url, headers, lot["id"], 20)).raise_for_status()
 
-    await expire_lot(lot["id"])
+    await expire_stage(room)
     assert (await bid(client, url, player, lot["id"], 21)).status_code == 409
     current = (await client.get(url, headers=host)).json()
-    assert current["auction"]["closedLots"][0]["winnerNick"] == "Лис"
-    assert current["auction"]["closedLots"][0]["winningAmount"] == 20
+    assert current["building"]["closedLots"][0]["winnerNick"] == "Лис"
+    assert current["building"]["closedLots"][0]["winningAmount"] == 20
     assert [entry["balance"] for entry in current["players"]] == [80, 100]
 
 
-async def test_older_started_room_opens_same_lot_for_both_players(client):
-    url, host, player, lot = await start_auction(client)
+async def test_older_started_room_opens_same_lots_for_both_players(client):
+    url, host, player, room = await start_auction(client)
+    old_lots = room["auction"]["lots"]
     async with SessionLocal.begin() as session:
         await session.execute(delete(LobbyRound))
-        await session.execute(delete(LobbyAuctionLot).where(LobbyAuctionLot.id == lot["id"]))
+        await session.execute(delete(LobbyAuctionLot))
 
     responses = await asyncio.gather(client.get(url, headers=host), client.get(url, headers=player))
-    lots = [response.json()["auction"] for response in responses]
-    assert lots[0]["id"] == lots[1]["id"] != lot["id"]
-    await expire_lot(lots[0]["id"])
+    lots = [response.raise_for_status().json()["auction"]["lots"] for response in responses]
+    assert lots[0] == lots[1] and lots[0][0]["id"] != old_lots[0]["id"]
+    await expire_stage(room)
     assert await advance_next_due_round()
     result = (await client.get(url, headers=host)).json()
-    assert result["auction"]["closedLots"][0]["winnerPlayerId"] is None
+    assert result["building"]["closedLots"][0]["winnerPlayerId"] is None
     assert [entry["balance"] for entry in result["players"]] == [100, 100]
+
+
+async def test_sequential_round_keeps_closed_lots_and_existing_bid(client):
+    url, host, _, room = await start_auction(client)
+    first, second = room["auction"]["lots"][:2]
+    (await bid(client, url, host, second["id"], 7)).raise_for_status()
+    async with SessionLocal.begin() as session:
+        await session.execute(delete(LobbyAuctionLot).where(LobbyAuctionLot.number > 2))
+        await session.execute(update(LobbyAuctionLot).where(LobbyAuctionLot.id == first["id"]).values(
+            closed_at=func.clock_timestamp(), winner_player_id=room["myPlayerId"], winning_amount=8,
+        ))
+        await session.execute(update(LobbyPlayer).where(
+            LobbyPlayer.id == room["myPlayerId"],
+        ).values(balance=92))
+        await session.execute(update(LobbyRound).values(phase_ends_at=None))
+    assert await advance_next_due_round()
+    current = (await client.get(url, headers=host)).raise_for_status().json()
+    auction = current["auction"]
+    assert len(auction["lots"]) == settings.game_letters_per_auction
+    assert auction["lots"][0]["closed"] and auction["lots"][1]["myBid"] == 7
+    assert (auction["availableCoins"], auction["reservedCoins"]) == (85, 7)
+    await expire_stage(current)
+    assert await advance_next_due_round()
+    current = (await client.get(url, headers=host)).raise_for_status().json()
+    assert current["building"]["letters"] == ["К", "О"]
+    assert current["players"][0]["balance"] == 85
 
 
 async def test_round_scores_unique_word_unused_letter_and_final_balance(client, monkeypatch):
     monkeypatch.setattr(settings, "game_letters_per_auction", 4)
-    url, host, player, lot = await start_auction(client, words=["КОТ", "КО"], rounds=2)
-    for amount in (5, 5, 5, 4):
+    url, host, player, room = await start_auction(client, words=["КОТ", "КО"], rounds=2)
+    for lot, amount in zip(room["auction"]["lots"], (5, 5, 5, 6), strict=True):
         (await bid(client, url, host, lot["id"], amount)).raise_for_status()
-        await expire_lot(lot["id"])
-        assert await advance_next_due_round()
-        room = (await client.get(url, headers=host)).json()
-        lot = room["auction"]
+    await expire_stage(room)
+    assert await advance_next_due_round()
+    room = (await client.get(url, headers=host)).json()
     assert room["status"] == "BUILDING"
     assert room["building"]["letters"][:3] == ["К", "О", "Т"]
     assert len(room["building"]["closedLots"]) == 4
@@ -277,31 +338,29 @@ async def test_round_scores_unique_word_unused_letter_and_final_balance(client, 
     await expire_stage(room)
     assert await advance_next_due_round()
     room = (await client.get(url, headers=host)).json()
-    assert room["currentRound"] == 2 and room["auction"]["myLetters"] == []
-    assert [entry["balance"] for entry in room["players"]] == [81, 100]
+    assert room["currentRound"] == 2 and room["auction"]["closedLots"] == []
+    assert [entry["balance"] for entry in room["players"]] == [79, 100]
     assert (await client.post(f"{url}/round/next", headers=host, json={"roundNumber": 1})).status_code == 409
 
-    while room["auction"]:
-        await expire_lot(room["auction"]["id"])
-        assert await advance_next_due_round()
-        room = (await client.get(url, headers=host)).json()
+    await expire_stage(room)
+    assert await advance_next_due_round()
+    room = (await client.get(url, headers=host)).json()
     await expire_stage(room)
     assert (await submit(client, url, host, [], round_number=2)).status_code == 409
     room = (await client.get(url, headers=host)).json()
     assert room["status"] == "FINISHED"
     assert room["results"]["winnerIds"] == [room["myPlayerId"]]
-    assert [entry["totalPoints"] for entry in room["results"]["players"]] == [66.5, 50]
+    assert [entry["totalPoints"] for entry in room["results"]["players"]] == [65.5, 50]
     assert not await advance_next_due_round()
 
 
 async def test_shared_word_has_base_score_and_only_first_player_gets_bonus(client, monkeypatch):
     monkeypatch.setattr(settings, "game_letters_per_auction", 6)
-    url, host, player, lot = await start_auction(client, words=["КОТ"])
-    for bidder in [host] * 3 + [player] * 3:
-        (await bid(client, url, bidder, lot["id"], 1)).raise_for_status()
-        await expire_lot(lot["id"])
-        assert await advance_next_due_round()
-        lot = (await client.get(url, headers=host)).json()["auction"]
+    url, host, player, room = await start_auction(client, words=["КОТ"])
+    for lot, bidder in zip(room["auction"]["lots"], [host] * 3 + [player] * 3, strict=True):
+        (await bid(client, url, bidder, lot["id"], 5)).raise_for_status()
+    await expire_stage(room)
+    assert await advance_next_due_round()
 
     (await submit(client, url, player, ["КОТ"])).raise_for_status()
     room = (await submit(client, url, host, ["КОТ"])).json()
@@ -310,4 +369,4 @@ async def test_shared_word_has_base_score_and_only_first_player_gets_bonus(clien
     assert [entry["roundPoints"] for entry in scores] == [19, 9]
     assert all(entry["words"] == [{"word": "КОТ", "points": 9, "unique": False}] for entry in scores)
     room = (await client.post(f"{url}/round/next", headers=host, json={"roundNumber": 1})).json()
-    assert room["currentRound"] == 2 and room["auction"]["number"] == 1
+    assert room["currentRound"] == 2 and room["auction"]["lots"][0]["number"] == 1

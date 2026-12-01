@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, String, UniqueConstraint, text
+from sqlalchemy import DateTime, ForeignKey, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -10,7 +10,6 @@ class LobbyAuctionLot(Base):
     __tablename__ = "lobby_auction_lots"
     __table_args__ = (
         UniqueConstraint("lobby_id", "round_number", "number"),
-        Index("ix_lobby_auction_due", "ends_at", postgresql_where=text("closed_at IS NULL")),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

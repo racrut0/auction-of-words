@@ -74,15 +74,21 @@ class LotResult(CamelModel):
     winning_amount: int | None
 
 
-class LobbyAuctionDto(CamelModel):
+class AuctionLotDto(CamelModel):
     id: int
     number: int
-    lot_count: int
     letter: str
+    min_bid: int
+    my_bid: int | None
+    closed: bool
+
+
+class LobbyAuctionDto(CamelModel):
     ends_at: datetime
     server_time: datetime
-    my_bid: int | None
-    my_letters: list[str]
+    lots: list[AuctionLotDto]
+    reserved_coins: int
+    available_coins: int
     closed_lots: list[LotResult]
 
 

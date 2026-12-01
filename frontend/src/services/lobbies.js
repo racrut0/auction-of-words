@@ -27,6 +27,9 @@ export const lobbyService = {
   bid(code, token, lotId, amount) {
     return request(`${roomPath(code)}/auction/bid`, { method: "PUT", token, data: { lotId, amount } });
   },
+  cancelBid(code, token, lotId) {
+    return request(`${roomPath(code)}/auction/bid/${lotId}`, { method: "DELETE", token });
+  },
   submitWords(code, token, roundNumber, words) {
     return request(`${roomPath(code)}/words`, { method: "POST", token, data: { roundNumber, words } });
   },
