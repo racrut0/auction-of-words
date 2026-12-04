@@ -1,9 +1,13 @@
 import defaultWords from "../data/words.txt?raw";
 
+export const MAX_AUCTION_GROUP_SECONDS = 120;
+
 export const DEFAULT_SETTINGS = {
   maxPlayers: 6,
   startingCoins: 100,
   rounds: 3,
+  auctionGroupSeconds: 20,
+  minimumBid: 5,
   playerOrder: "random",
   letterPenalty: 2,
 };
@@ -39,7 +43,9 @@ export function validateLobbySettings(values) {
     maxPlayers: [2, 6, "Количество игроков должно быть от 2 до 6."],
     startingCoins: [1, 10000, "Стартовый капитал должен быть от 1 до 10000 монет."],
     rounds: [1, 10, "Количество раундов должно быть от 1 до 10."],
+    auctionGroupSeconds: [1, MAX_AUCTION_GROUP_SECONDS, `Время на 4 лота должно быть от 1 до ${MAX_AUCTION_GROUP_SECONDS} секунд.`],
     letterPenalty: [0, 100, "Штраф должен быть от 0 до 100 очков."],
+    minimumBid: [1, 10000, "Минимальная ставка должна быть от 1 до 10 000 монет"],
   };
   for (const [name, [min, max, message]] of Object.entries(limits)) {
     const value = Number(values[name]);

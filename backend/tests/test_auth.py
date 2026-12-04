@@ -178,6 +178,7 @@ async def test_profile_returns_empty_statistics(client):
         "gamesWon": 0,
         "winRate": 0.0,
         "bestScore": 0,
+        "avatarUrl": None,
     }
 
 

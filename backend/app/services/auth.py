@@ -7,10 +7,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import ServiceError
 from app.core.security import create_access_token, hash_password, verify_password
-from app.models.game import GameStatus, PlayerState
 from app.models.user import Role, User
 from app.schemas.auth import AuthRequest, AuthResponse, ForgotPasswordResponse
 from app.schemas.profile import ProfileDto
+from app.services.avatars import avatar_url
+from app.services.statistics import profile_stats
 
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 RESET_TOKEN_MINUTES = 15
@@ -188,35 +189,12 @@ async def change_email(session: AsyncSession, user: User, email: str | None) -> 
 
 
 async def get_profile(session: AsyncSession, user: User) -> ProfileDto:
-    states = (
-        await session.scalars(
-            select(PlayerState)
-            .where(PlayerState.user_id == user.id)
-            .order_by(PlayerState.id)
-        )
-    ).all()
-
-    played = 0
-    won = 0
-    best = 0
-    for state in states:
-        game = state.game
-        if game is None or game.status != GameStatus.FINISHED:
-            continue
-        played += 1
-        best = max(best, state.score)
-        max_score = max((player.score for player in game.players), default=0)
-        if state.score >= max_score:
-            won += 1
-
-    win_rate = 0.0 if played == 0 else round(100.0 * won / played, 1)
+    stats = await profile_stats(session, user.id)
     return ProfileDto(
         username=user.username,
         role=user.role.value,
         email=user.email,
         email_confirmed=user.email_confirmed,
-        games_played=played,
-        games_won=won,
-        win_rate=win_rate,
-        best_score=best,
+        avatar_url=await avatar_url(session, user.id),
+        **stats.model_dump(),
     )

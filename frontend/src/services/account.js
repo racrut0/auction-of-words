@@ -1,6 +1,7 @@
-export async function request(path, { method = "GET", data, token, signal } = {}) {
+export async function request(path, { method = "GET", data, file, token, signal } = {}) {
   const headers = { Accept: "application/json" };
   if (data) headers["Content-Type"] = "application/json";
+  if (file) headers["Content-Type"] = file.type || "application/octet-stream";
   if (token) headers.Authorization = `Bearer ${token}`;
 
   const timeout = AbortSignal.timeout(15000);
@@ -9,7 +10,7 @@ export async function request(path, { method = "GET", data, token, signal } = {}
     response = await fetch(`/api${path}`, {
       method,
       headers,
-      body: data ? JSON.stringify(data) : undefined,
+      body: file ?? (data ? JSON.stringify(data) : undefined),
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       cache: "no-store",
     });
@@ -51,4 +52,8 @@ export function getProfile(token, signal) {
 
 export function changeProfileEmail(token, email) {
   return request("/profile/email", { method: "PUT", data: { email }, token });
+}
+
+export function uploadProfilePhoto(token, file) {
+  return request("/avatars/me", { method: "PUT", token, file });
 }

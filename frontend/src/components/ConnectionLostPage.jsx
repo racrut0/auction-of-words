@@ -1,25 +1,15 @@
-import { useState } from "react";
-
-export default function ConnectionLostPage({ gameCode = "R8M4K2", onBack }) {
-  const [retrying, setRetrying] = useState(false);
-
-  const retry = () => {
-    setRetrying(true);
-    setTimeout(() => setRetrying(false), 1500);
-  };
-
+export default function ConnectionLostPage({ error, retrying, onRetry, onBack }) {
   return (
-    <section className="card connection">
-      <h1>Соединение прервано</h1>
-      <p className="lead">Восстанавливается подключение к партии {gameCode}</p>
+    <section className="card connection" aria-labelledby="connection-title">
+      <h1 id="connection-title">Соединение прервано</h1>
       <div className="status" role="status" aria-live="polite">
-        Восстановление состояния игры…
+        {retrying ? "Восстанавливаем подключение…" : error.message}
       </div>
       <div className="actions">
-        <button className="btn btn-primary" onClick={retry} disabled={retrying}>
+        <button className="btn btn-primary" type="button" onClick={onRetry} disabled={retrying}>
           {retrying ? "Подключаемся…" : "Попробовать ещё раз"}
         </button>
-        <button className="btn btn-soft" onClick={onBack}>Вернуться в лобби</button>
+        <button className="btn btn-soft" type="button" onClick={onBack}>Вернуться в лобби</button>
       </div>
     </section>
   );

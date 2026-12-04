@@ -30,6 +30,13 @@ export default function WordBuildingPanel({ building, pending, onSubmit }) {
   const remaining = tiles.filter((tile) => !tile.used);
   const available = countLetters(remaining.map((tile) => tile.letter));
   const selectedWords = new Set(selected);
+  const possibleWords = [];
+  const otherWords = [];
+  for (const word of building.wordBank) {
+    const chosen = selectedWords.has(word);
+    const possible = chosen || fits(word, available);
+    (possible ? possibleWords : otherWords).push({ word, chosen, possible });
+  }
 
   function toggle(word) {
     if (!canAct) return;
@@ -46,25 +53,24 @@ export default function WordBuildingPanel({ building, pending, onSubmit }) {
         <span className="muted">Купленные буквы</span>
         {tiles.length ? <ul className="letter-tiles">{tiles.map((tile, index) =>
           <li key={index} className={tile.used ? "used" : ""}>{tile.letter}</li>
-        )}</ul> : <p>Букв нет.</p>}
+        )}</ul> : <p>Букв нет</p>}
       </div>
       <div className="building-grid round-section">
         <section aria-labelledby="word-bank-heading">
           <h3 id="word-bank-heading">Банк слов</h3>
-          <div className="building-bank">{building.wordBank.map((word) => {
-            const chosen = selectedWords.has(word);
-            return <button key={word} type="button" className="btn" aria-pressed={chosen}
-              disabled={!canAct || (!chosen && !fits(word, available))} onClick={() => toggle(word)}>
+          <div className="building-bank">{[...possibleWords, ...otherWords].map(({ word, chosen, possible }) => (
+            <button key={word} type="button" className="btn" aria-pressed={chosen}
+              disabled={!canAct || !possible} onClick={() => toggle(word)}>
               <strong>{word}</strong><span>{word.length ** 2}</span>
-            </button>;
-          })}</div>
+            </button>
+          ))}</div>
         </section>
         <section className="building-selection" aria-labelledby="selected-words-heading">
           <h3 id="selected-words-heading">Выбранные слова</h3>
           {selected.length > 0 ? <ul>{selected.map((word) => <li key={word}>{word}</li>)}</ul>
-            : <p className="muted">Слова пока не выбраны.</p>}
+            : <p className="muted">Слова пока не выбраны</p>}
           <p className="stage-caption">Осталось букв: {remaining.length}</p>
-          {submitted ? <p role="status">Выбор принят. Ждём остальных игроков.</p> : (
+          {submitted ? <p role="status">Ждём остальных игроков</p> : (
             <button className="btn btn-primary" disabled={!canAct} onClick={() => onSubmit(selection)}>
               {selection.length ? "Отправить слова" : "Завершить без слов"}
             </button>

@@ -4,6 +4,11 @@ from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+DEFAULT_AUCTION_GROUP_SECONDS = 20
+MAX_AUCTION_GROUP_SECONDS = 120
+REMATCH_SECONDS = 30
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -30,9 +35,11 @@ class Settings(BaseSettings):
     ]
 
     game_letters_per_auction: int = Field(default=16, ge=2, le=60)
-    game_auction_round_seconds: int = Field(default=60, ge=1)
     game_build_timeout_seconds: int = Field(default=40, ge=1)
     game_results_seconds: int = Field(default=15, ge=1)
+    lobby_idle_seconds: int = Field(default=1800, ge=1)
+    game_idle_seconds: int = Field(default=900, ge=1)
+    game_summary_seconds: int = Field(default=900, ge=1)
 
     @field_validator("cors_origins", mode="before")
     @classmethod

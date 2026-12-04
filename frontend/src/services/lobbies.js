@@ -15,6 +15,21 @@ export const lobbyService = {
   create(token, settings, words) {
     return request("/lobbies", { method: "POST", token, data: { settings, words } });
   },
+  createRematch(code, token, settings, words) {
+    return request(`${roomPath(code)}/rematch/lobby`, { method: "POST", token, data: { settings, words } });
+  },
+  acceptRematch(code, token) {
+    return request(`${roomPath(code)}/rematch`, { method: "POST", token });
+  },
+  cancelRematch(code, token) {
+    return request(`${roomPath(code)}/rematch`, { method: "DELETE", token });
+  },
+  claimRematch(code, token) {
+    return request(`${roomPath(code)}/rematch/lead`, { method: "POST", token });
+  },
+  playerProfile(code, playerId, token, signal) {
+    return request(`${roomPath(code)}/players/${playerId}/profile`, { token, signal });
+  },
   join(code, token) {
     return request(`${roomPath(code)}/join`, { method: "POST", token });
   },

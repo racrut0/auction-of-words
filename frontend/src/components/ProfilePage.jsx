@@ -2,11 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { getGuestProfile } from "../data/profile.js";
 import { changeProfileEmail, getProfile } from "../services/account.js";
 import { validateEmail } from "../validation.js";
-import { plural } from "../lib/lobby.js";
+import ProfilePhoto from "./ProfilePhoto.jsx";
+import ProfileStatistics from "./ProfileStatistics.jsx";
 
-const numberFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 });
-
-export default function ProfilePage({ user, onSessionExpired, onBack }) {
+export default function ProfilePage({ user, signingOut, onLogout, onBack }) {
   const { guest, token } = user;
   const [accountProfile, setAccountProfile] = useState(null);
   const [loadError, setLoadError] = useState(null);
@@ -92,95 +91,95 @@ export default function ProfilePage({ user, onSessionExpired, onBack }) {
     setLoadAttempt((attempt) => attempt + 1);
   }
 
+  const actions = (
+    <div className="profile-actions">
+      <button className="btn btn-soft" type="button" onClick={onBack}>← В лобби</button>
+      <button className="btn btn-danger" type="button" onClick={onLogout} disabled={signingOut}>
+        {signingOut ? "Выход…" : loadError?.status === 401 ? "Войти снова" : "Выйти"}
+      </button>
+    </div>
+  );
+
   if (loadError || !profile) {
     return (
       <section className="card profile-feedback" aria-labelledby="profile-title">
         <h1 id="profile-title">Профиль игрока</h1>
         {loadError ? <p className="error" role="alert">{loadError.message}</p>
           : <p role="status">Загрузка профиля…</p>}
-        <div className="profile-form-actions">
-          {loadError?.status === 401 && (
-            <button className="btn btn-primary" type="button" onClick={onSessionExpired}>Войти снова</button>
-          )}
-          {loadError && loadError.status !== 401 && (
-            <button className="btn btn-primary" type="button" onClick={retry}>Повторить</button>
-          )}
-          <button className="btn btn-soft" type="button" onClick={onBack}>Вернуться в лобби</button>
-        </div>
+        {loadError && loadError.status !== 401 && (
+          <button className="btn btn-primary" type="button" onClick={retry}>Повторить</button>
+        )}
+        {actions}
       </section>
     );
   }
 
   return (
     <section className="lobby-page profile-page" aria-labelledby="profile-title">
-      <div className="page-heading">
-        <h1 id="profile-title">Профиль игрока</h1>
-        <p>Данные игрока и статистика партий</p>
-      </div>
+      <div className="page-heading"><h1 id="profile-title">Профиль игрока</h1></div>
 
       <div className="profile-grid">
-        <section className="panel profile-account" aria-labelledby="profile-account-title">
-          <h2 id="profile-account-title">Данные игрока</h2>
-          <dl className="profile-details">
-            <div><dt>Имя игрока</dt><dd>{profile.username}</dd></div>
-            <div><dt>Тип профиля</dt><dd>{guest ? "Гостевой" : "Аккаунт"}</dd></div>
-            <div>
-              <dt>E-mail</dt>
-              <dd>
-                <span>{profile.email || "Не указан"}</span>
-                {profile.email && (
-                  <span className={`profile-email-status${profile.emailConfirmed ? " confirmed" : ""}`}>
-                    {profile.emailConfirmed ? "Подтверждён" : "Не подтверждён"}
-                  </span>
-                )}
-              </dd>
-            </div>
-          </dl>
-
-          {!guest && (
-            <button className="btn profile-edit" type="button" ref={editButton}
-              onClick={editEmail} disabled={editing} aria-expanded={editing}
-              aria-controls={editing ? "profile-email-form" : undefined}>
-              {profile.email ? "Изменить почту" : "Добавить почту"}
-            </button>
-          )}
-          {guest && <p className="profile-note">Для добавления почты нужен аккаунт.</p>}
-
-          {editing && (
-            <form id="profile-email-form" className="profile-email-form" noValidate onSubmit={saveEmail} aria-busy={saving}
-              onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); cancel(); } }}>
-              <label className="field" htmlFor="profile-email">
-                <span>Новый e-mail</span>
-                <input id="profile-email" ref={emailInput} type="email" autoComplete="email" maxLength={128}
-                  value={email} disabled={saving} aria-invalid={Boolean(error)} aria-describedby={error ? "profile-email-error" : undefined}
-                  onChange={(event) => { setEmail(event.target.value); setError(""); }} />
-              </label>
-              {error && <p id="profile-email-error" className="field-error" role="alert">{error}</p>}
-              <div className="profile-form-actions">
-                <button className="btn btn-primary" type="submit" disabled={saving}>
-                  {saving ? "Сохранение…" : "Сохранить"}
-                </button>
-                <button className="btn" type="button" onClick={cancel} disabled={saving}>Отмена</button>
+        <div className="profile-column">
+          <section className="panel" aria-labelledby="profile-account-title">
+            <h2 id="profile-account-title">Данные игрока</h2>
+            <ProfilePhoto profile={profile} user={user} />
+            <dl className="profile-details">
+              <div><dt>Имя игрока</dt><dd>{profile.username}</dd></div>
+              <div>
+                <dt>Тип профиля</dt>
+                <dd className="profile-type">
+                  {guest ? "Гостевой" : "Аккаунт"}
+                  {guest && <button className="link profile-change" type="button" onClick={onLogout}
+                    disabled={signingOut}>Изменить</button>}
+                </dd>
               </div>
-            </form>
-          )}
-          {notice && <p className="profile-notice" role="status">{notice}</p>}
-        </section>
+              <div>
+                <dt>E-mail</dt>
+                <dd>
+                  <span>{profile.email || "Не указан"}</span>
+                  {profile.email && (
+                    <span className={`profile-email-status${profile.emailConfirmed ? " confirmed" : ""}`}>
+                      {profile.emailConfirmed ? "Подтверждён" : "Не подтверждён"}
+                    </span>
+                  )}
+                </dd>
+              </div>
+            </dl>
 
-        <section className="panel profile-results" aria-labelledby="profile-results-title">
-          <h2 id="profile-results-title">Статистика партий</h2>
-          <dl className="profile-statistics">
-            <div><dt>Сыграно партий</dt><dd>{numberFormat.format(profile.gamesPlayed)}</dd></div>
-            <div className="profile-wins"><dt>Выиграно партий</dt><dd>{numberFormat.format(profile.gamesWon)}</dd></div>
-            <div><dt>Процент побед</dt><dd>{numberFormat.format(profile.winRate)}<span className="profile-stat-unit">%</span></dd></div>
-            <div><dt>Лучший результат</dt><dd>{numberFormat.format(profile.bestScore)} <span className="profile-stat-unit">{plural(profile.bestScore, ["очко", "очка", "очков"])}</span></dd></div>
-          </dl>
-          {profile.gamesPlayed === 0 && <p className="profile-note">Пока нет завершённых партий.</p>}
-        </section>
-      </div>
+            {!guest && (
+              <button className="btn profile-edit" type="button" ref={editButton}
+                onClick={editEmail} disabled={editing} aria-expanded={editing}
+                aria-controls={editing ? "profile-email-form" : undefined}>
+                {profile.email ? "Изменить почту" : "Добавить почту"}
+              </button>
+            )}
 
-      <div className="page-footer-actions">
-        <button className="btn btn-soft" type="button" onClick={onBack}>Вернуться в лобби</button>
+            {editing && (
+              <form id="profile-email-form" className="profile-email-form" noValidate onSubmit={saveEmail} aria-busy={saving}
+                onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); cancel(); } }}>
+                <label className="field" htmlFor="profile-email">
+                  <span>Новый e-mail</span>
+                  <input id="profile-email" ref={emailInput} type="email" autoComplete="email" maxLength={128}
+                    value={email} disabled={saving} aria-invalid={Boolean(error)} aria-describedby={error ? "profile-email-error" : undefined}
+                    onChange={(event) => { setEmail(event.target.value); setError(""); }} />
+                </label>
+                {error && <p id="profile-email-error" className="field-error" role="alert">{error}</p>}
+                <div className="profile-form-actions">
+                  <button className="btn btn-primary" type="submit" disabled={saving}>
+                    {saving ? "Сохранение…" : "Сохранить"}
+                  </button>
+                  <button className="btn" type="button" onClick={cancel} disabled={saving}>Отмена</button>
+                </div>
+              </form>
+            )}
+            {notice && <p className="profile-notice" role="status">{notice}</p>}
+          </section>
+        </div>
+
+        <div className="profile-column">
+          <ProfileStatistics profile={profile} />
+          {actions}
+        </div>
       </div>
     </section>
   );

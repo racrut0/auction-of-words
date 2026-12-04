@@ -76,7 +76,7 @@ export default function LobbyPage({ token, query, onCreate, onOpen }) {
           <tbody>
             {query.loading && <tr><td colSpan={5} className="empty-state">Загрузка лобби…</td></tr>}
             {!query.loading && !query.error && lobbies.length === 0 && (
-              <tr><td colSpan={5} className="empty-state">Доступных лобби пока нет. Можно создать новую партию.</td></tr>
+              <tr><td colSpan={5} className="empty-state">Пока нет доступных лобби</td></tr>
             )}
             {lobbies.map((lobby) => {
               const { isMember } = lobby;

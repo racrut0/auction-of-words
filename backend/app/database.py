@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator
 
+from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -29,7 +30,16 @@ async def get_session() -> AsyncIterator[AsyncSession]:
 
 
 async def init_models() -> None:
-    import app.models  # noqa: F401
+    from app.models.avatar import UserAvatar
+    from app.models.statistics import PlayerStats, RecordedMatch
+    from app.models.user import User
+    from app.services.statistics import import_old_statistics
 
     async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
+        existing = await connection.run_sync(lambda conn: set(inspect(conn).get_table_names()))
+        tables = [User.__table__, UserAvatar.__table__, PlayerStats.__table__, RecordedMatch.__table__]
+        await connection.run_sync(lambda conn: Base.metadata.create_all(conn, tables=tables))
+        if PlayerStats.__tablename__ not in existing:
+            async with AsyncSession(bind=connection) as session:
+                await import_old_statistics(session, existing)
+                await session.commit()
