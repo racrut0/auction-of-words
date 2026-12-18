@@ -1,9 +1,11 @@
 import re
 from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
 from pydantic import Field, field_validator
 
+from app.config import DEFAULT_AUCTION_GROUP_SECONDS, MAX_AUCTION_GROUP_SECONDS
 from app.models.game import GameStatus
 from app.schemas.common import CamelModel
 
@@ -12,6 +14,8 @@ class LobbySettings(CamelModel):
     max_players: int = Field(strict=True, ge=2, le=6)
     starting_coins: int = Field(strict=True, ge=1, le=10000)
     rounds: int = Field(strict=True, ge=1, le=10)
+    auction_group_seconds: int = Field(default=DEFAULT_AUCTION_GROUP_SECONDS, strict=True, ge=1, le=MAX_AUCTION_GROUP_SECONDS)
+    minimum_bid: int = Field(default=5, strict=True, ge=1, le=10000)
     player_order: Literal["random", "join"]
     letter_penalty: int = Field(strict=True, ge=0, le=100)
 
@@ -64,6 +68,7 @@ class LobbyPlayerDto(CamelModel):
     balance: int
     turn_position: int | None
     left: bool
+    avatar_url: str | None = None
 
 
 class LotResult(CamelModel):
@@ -74,15 +79,22 @@ class LotResult(CamelModel):
     winning_amount: int | None
 
 
-class LobbyAuctionDto(CamelModel):
+class AuctionLotDto(CamelModel):
     id: int
     number: int
-    lot_count: int
     letter: str
+    min_bid: int
+    my_bid: int | None
+    closed: bool
+
+
+class LobbyAuctionDto(CamelModel):
     ends_at: datetime
     server_time: datetime
-    my_bid: int | None
-    my_letters: list[str]
+    lot_count: int
+    lots: list[AuctionLotDto]
+    reserved_coins: int
+    available_coins: int
     closed_lots: list[LotResult]
 
 
@@ -113,11 +125,37 @@ class PlayerRoundResult(CamelModel):
     total_points: float
 
 
+class RoundScores(CamelModel):
+    number: int
+    points: dict[int, int]
+
+
 class LobbyResultsDto(CamelModel):
     players: list[PlayerRoundResult]
     winner_ids: list[int]
+    round_scores: list[RoundScores] = Field(default_factory=list)
+    report_id: UUID | None = None
     ends_at: datetime | None = None
     server_time: datetime | None = None
+
+
+class RematchPlayerDto(CamelModel):
+    id: int
+    nick: str
+    avatar_url: str | None
+    status: Literal["pending", "accepted", "declined"]
+
+
+class RematchDto(CamelModel):
+    expires_at: datetime
+    waiting_ends_at: datetime | None
+    server_time: datetime
+    leader_id: int | None
+    players: list[RematchPlayerDto]
+    waiting: bool
+    can_create: bool
+    can_claim: bool
+    destination_code: str | None = None
 
 
 class LobbyRoom(CamelModel):
@@ -133,3 +171,4 @@ class LobbyRoom(CamelModel):
     auction: LobbyAuctionDto | None = None
     building: LobbyBuildingDto | None = None
     results: LobbyResultsDto | None = None
+    rematch: RematchDto | None = None

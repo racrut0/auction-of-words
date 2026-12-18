@@ -9,16 +9,23 @@ os.environ["DATABASE_URL"] = os.environ.get(
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from app.database import Base, engine
+from app.config import settings
+from app.database import Base, engine, init_models
 from app.main import app
+from app.services import lobbies
 
 
 @pytest.fixture(autouse=True)
-async def reset_database():
+async def reset_database(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "match_reports_dir", tmp_path / "reports")
+    lobbies.rooms.clear()
+    lobbies.memberships.clear()
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.drop_all)
-        await connection.run_sync(Base.metadata.create_all)
+    await init_models()
     yield
+    lobbies.rooms.clear()
+    lobbies.memberships.clear()
 
 
 @pytest.fixture

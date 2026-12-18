@@ -5,7 +5,6 @@ export default function LobbyPage({ token, query, onCreate, onOpen }) {
   const lobbies = query.data ?? [];
   const [code, setCode] = useState("");
   const [error, setError] = useState("");
-  const [leaveError, setLeaveError] = useState("");
   const [pending, setPending] = useState(false);
 
   async function join(value) {
@@ -17,20 +16,6 @@ export default function LobbyPage({ token, query, onCreate, onOpen }) {
       onOpen(lobby.code);
     } catch (e) {
       setError(e.message);
-    } finally {
-      setPending(false);
-    }
-  }
-
-  async function leave(code) {
-    if (pending) return;
-    setPending(true);
-    setLeaveError("");
-    try {
-      await lobbyService.leave(code, token);
-      query.refresh();
-    } catch (e) {
-      setLeaveError(e.message);
     } finally {
       setPending(false);
     }
@@ -67,36 +52,39 @@ export default function LobbyPage({ token, query, onCreate, onOpen }) {
 
       <section className="panel available-lobbies" aria-labelledby="available-title">
         <h2 id="available-title">Доступные лобби</h2>
-        {leaveError && <p className="form-error" role="alert">{leaveError}</p>}
         {query.error && <p className="form-error" role="alert">{query.error.message}{" "}
           <button className="link" onClick={() => query.refresh()}>Обновить</button>
         </p>}
-        <table className="data-table lobby-table">
-          <thead><tr><th>Код</th><th>Создатель</th><th>Игроки</th><th>Состояние</th><th><span className="visually-hidden">Подключение</span></th></tr></thead>
-          <tbody>
-            {query.loading && <tr><td colSpan={5} className="empty-state">Загрузка лобби…</td></tr>}
+        <table className="data-table lobby-table" role="table" aria-labelledby="available-title">
+          <thead role="rowgroup"><tr role="row">
+            <th role="columnheader" scope="col">Код</th>
+            <th role="columnheader" scope="col">Создатель</th>
+            <th role="columnheader" scope="col">Игроки</th>
+            <th role="columnheader" scope="col">Состояние</th>
+          </tr></thead>
+          <tbody role="rowgroup">
+            {query.loading && <tr><td colSpan={4} className="empty-state">Загрузка лобби…</td></tr>}
             {!query.loading && !query.error && lobbies.length === 0 && (
-              <tr><td colSpan={5} className="empty-state">Доступных лобби пока нет. Можно создать новую партию.</td></tr>
+              <tr><td colSpan={4} className="empty-state">Пока нет доступных лобби</td></tr>
             )}
             {lobbies.map((lobby) => {
               const { isMember } = lobby;
               const waiting = lobby.status === "LOBBY";
               const isFull = lobby.playerCount >= lobby.maxPlayers && !isMember;
               return (
-                <tr key={lobby.code}>
-                  <td className="lobby-code">{lobby.code}</td>
-                  <td>{lobby.creatorNick}</td>
-                  <td>{lobby.playerCount} из {lobby.maxPlayers}</td>
-                  <td className="muted">{waiting ? "Ожидание" : "Идёт игра"}</td>
-                  <td className="table-action"><div className="lobby-row-actions">
-                    <button className="btn btn-primary" disabled={pending || isFull || (!waiting && !isMember)}
+                <tr key={lobby.code} role="row" className="lobby-list-row">
+                  <td role="cell" className="lobby-code">{lobby.code}</td>
+                  <td role="cell">{lobby.creatorNick}</td>
+                  <td role="cell" className="lobby-player-count">{lobby.playerCount} из {lobby.maxPlayers}</td>
+                  <td role="cell" className="lobby-state-cell">
+                    <span className="muted">{waiting ? "Ожидание" : "Идёт игра"}</span>
+                    <button className={`btn ${isMember ? "btn-return" : "btn-primary"}`} type="button"
+                      disabled={pending || isFull || (!waiting && !isMember)}
                       onClick={() => isMember ? onOpen(lobby.code) : join(lobby.code)}
-                      aria-label={`${isMember ? "Открыть лобби" : "Подключиться к лобби"} ${lobby.code}`}>
-                      {isMember ? "Открыть" : isFull ? "Мест нет" : "Подключиться"}
+                      aria-label={`${isMember ? "Вернуться в лобби" : "Подключиться к лобби"} ${lobby.code}`}>
+                      {isMember ? "Вернуться в лобби" : isFull ? "Мест нет" : "Подключиться"}
                     </button>
-                    {isMember && <button className="btn btn-danger" type="button" disabled={pending} onClick={() => leave(lobby.code)}
-                      aria-label={`Выйти из партии ${lobby.code}`}>Выйти из партии</button>}
-                  </div></td>
+                  </td>
                 </tr>
               );
             })}

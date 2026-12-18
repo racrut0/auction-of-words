@@ -48,7 +48,6 @@ DbSession = Annotated[AsyncSession, Depends(get_session)]
 
 async def get_lobby_identity(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
-    session: DbSession,
 ) -> LobbyIdentity:
     if credentials is None:
         raise ServiceError("Требуется авторизация", status_code=401)
@@ -64,10 +63,10 @@ async def get_lobby_identity(
         raise ServiceError("Недействительная гостевая сессия", status_code=401)
 
     account_id = payload.get("uid")
-    user = await session.get(User, account_id) if type(account_id) is int else None
-    if user is None:
-        raise ServiceError("Пользователь не найден", status_code=401)
-    return LobbyIdentity(f"account:{user.id}", user.username, user.id)
+    username = payload.get("sub")
+    if type(account_id) is not int or account_id < 1 or not isinstance(username, str) or not username:
+        raise ServiceError("Недействительный токен", status_code=401)
+    return LobbyIdentity(f"account:{account_id}", username, account_id)
 
 
 LobbyActor = Annotated[LobbyIdentity, Depends(get_lobby_identity)]

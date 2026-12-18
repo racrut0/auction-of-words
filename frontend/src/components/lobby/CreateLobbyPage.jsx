@@ -1,5 +1,8 @@
 import { useRef, useState } from "react";
-import { DEFAULT_SETTINGS, DEFAULT_WORDS, parseWordBank, plural, validateLobbySettings } from "../../lib/lobby.js";
+import useCountdown, { formatTime } from "../../hooks/useCountdown.js";
+import {
+  DEFAULT_SETTINGS, DEFAULT_WORDS, MAX_AUCTION_GROUP_SECONDS, parseWordBank, plural, validateLobbySettings,
+} from "../../lib/lobby.js";
 import { lobbyService } from "../../services/lobbies.js";
 
 function SettingField({ label, name, error, children }) {
@@ -17,8 +20,8 @@ function UnitInput({ unit, ...props }) {
   </span>;
 }
 
-export default function CreateLobbyPage({ user, onBack, onCreated }) {
-  const [settings, setSettings] = useState(DEFAULT_SETTINGS);
+export default function CreateLobbyPage({ user, onBack, onCreated, rematchRoom }) {
+  const [settings, setSettings] = useState(() => ({ ...DEFAULT_SETTINGS, ...rematchRoom?.settings }));
   const [errors, setErrors] = useState({});
   const [error, setError] = useState("");
   const [words, setWords] = useState(DEFAULT_WORDS);
@@ -29,6 +32,7 @@ export default function CreateLobbyPage({ user, onBack, onCreated }) {
   const [expanded, setExpanded] = useState(false);
   const fileInput = useRef(null);
   const uploadSequence = useRef(0);
+  const replaySeconds = useCountdown(rematchRoom?.rematch?.waitingEndsAt, rematchRoom?.rematch?.serverTime);
 
   function set(name, value) {
     setSettings((current) => ({ ...current, [name]: value }));
@@ -48,8 +52,8 @@ export default function CreateLobbyPage({ user, onBack, onCreated }) {
     setWordError("");
     setLoading(true);
     try {
-      if (!/\.txt$/i.test(file.name)) throw new Error("Нужно выбрать текстовый файл .txt.");
-      if (file.size > 512 * 1024) throw new Error("Размер файла не должен превышать 512 КБ.");
+      if (!/\.txt$/i.test(file.name)) throw new Error("Выберите текстовый файл .txt");
+      if (file.size > 512 * 1024) throw new Error("Размер файла не должен превышать 512 КБ");
       const parsed = parseWordBank(await file.text());
       if (sequence !== uploadSequence.current) return;
       setWords(parsed);
@@ -84,10 +88,14 @@ export default function CreateLobbyPage({ user, onBack, onCreated }) {
         maxPlayers: Number(settings.maxPlayers),
         startingCoins: Number(settings.startingCoins),
         rounds: Number(settings.rounds),
+        auctionGroupSeconds: Number(settings.auctionGroupSeconds),
+        minimumBid: Number(settings.minimumBid),
         playerOrder: settings.playerOrder,
         letterPenalty: Number(settings.letterPenalty),
       };
-      const lobby = await lobbyService.create(user.token, requestSettings, words);
+      const lobby = rematchRoom
+        ? await lobbyService.createRematch(rematchRoom.code, user.token, requestSettings, words)
+        : await lobbyService.create(user.token, requestSettings, words);
       onCreated(lobby.code);
     } catch (e) {
       setError(e.message);
@@ -96,9 +104,20 @@ export default function CreateLobbyPage({ user, onBack, onCreated }) {
     }
   }
 
+  async function goBack() {
+    try {
+      await onBack();
+    } catch (failure) {
+      setError(failure.message);
+    }
+  }
+
   return (
     <section className="lobby-page" aria-labelledby="create-title">
-      <div className="page-heading"><h1 id="create-title">Новая партия</h1><p>Настройки лобби</p></div>
+      <div className="page-heading"><h1 id="create-title">Новая партия</h1>
+        {rematchRoom ? <p role="timer">На создание лобби <strong>{formatTime(replaySeconds)}</strong></p>
+          : <p>Настройки лобби</p>}
+      </div>
       <div className="create-lobby-grid">
         <section className="panel settings-panel" aria-labelledby="settings-title">
           <h2 id="settings-title">Параметры партии</h2>
@@ -116,6 +135,16 @@ export default function CreateLobbyPage({ user, onBack, onCreated }) {
                 <input {...inputProps("rounds")} type="number" min="1" max="10" step="1" required />
               </SettingField>
             </div>
+            <div className="settings-row">
+              <SettingField label="Время на 4 лота" name="auctionGroupSeconds" error={errors.auctionGroupSeconds}>
+                <UnitInput {...inputProps("auctionGroupSeconds")} min="1" max={MAX_AUCTION_GROUP_SECONDS} step="1" unit="сек" />
+              </SettingField>
+              <SettingField label="Минимальная ставка" name="minimumBid" error={errors.minimumBid}>
+                <UnitInput {...inputProps("minimumBid")} min="1" max="10000" step="1"
+                  unit={plural(Number(settings.minimumBid), ["монета", "монеты", "монет"])} />
+                <span>На редкие буквы ставка вдвое выше</span>
+              </SettingField>
+            </div>
             <SettingField label="Порядок игроков" name="playerOrder" error={errors.playerOrder}>
               <select {...inputProps("playerOrder")}><option value="random">Случайный</option><option value="join">По порядку входа</option></select>
             </SettingField>
@@ -123,7 +152,8 @@ export default function CreateLobbyPage({ user, onBack, onCreated }) {
               <UnitInput {...inputProps("letterPenalty")} min="0" max="100" step="1" unit={plural(Number(settings.letterPenalty), ["очко", "очка", "очков"])} />
             </SettingField>
             {error && <p className="form-error" role="alert">{error}</p>}
-            <button className="btn btn-primary create-submit" type="submit" disabled={creating || loading || Boolean(wordError)}>
+            <button className="btn btn-primary create-submit" type="submit"
+              disabled={creating || loading || Boolean(wordError) || (rematchRoom && replaySeconds === 0)}>
               {creating ? "Создаётся лобби…" : "Создать лобби"}
             </button>
           </form>
@@ -148,7 +178,9 @@ export default function CreateLobbyPage({ user, onBack, onCreated }) {
           </button>}
         </section>
       </div>
-      <div className="page-footer-actions"><button className="btn btn-soft" onClick={onBack}>Вернуться в лобби</button></div>
+      <div className="page-footer-actions"><button className="btn btn-soft" type="button" onClick={goBack} disabled={creating}>
+        {rematchRoom ? "Отменить повтор" : "Вернуться в лобби"}
+      </button></div>
     </section>
   );
 }

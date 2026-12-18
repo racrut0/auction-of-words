@@ -6,14 +6,16 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.auth import router as auth_router
+from app.api.avatars import router as avatars_router
 from app.api.health import router as health_router
 from app.api.lobbies import router as lobbies_router
+from app.api.match_reports import router as match_reports_router
 from app.api.profile import router as profile_router
 from app.api.word_bank import router as word_bank_router
 from app.config import settings
 from app.core.errors import ServiceError, service_error_handler
 from app.database import engine, init_models
-from app.services.lobby_rounds import run_rounds
+from app.services.lobbies import run_rounds
 
 
 @asynccontextmanager
@@ -47,7 +49,9 @@ app.add_exception_handler(ServiceError, service_error_handler)
 
 app.include_router(health_router, prefix="/api")
 app.include_router(auth_router, prefix="/api")
+app.include_router(avatars_router, prefix="/api")
 app.include_router(lobbies_router, prefix="/api")
+app.include_router(match_reports_router, prefix="/api")
 app.include_router(profile_router, prefix="/api")
 app.include_router(word_bank_router, prefix="/api")
 

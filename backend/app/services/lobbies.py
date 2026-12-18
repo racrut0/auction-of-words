@@ -1,31 +1,36 @@
+import asyncio
 import re
 import secrets
-
-from sqlalchemy import and_, func, or_, select
-from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import joinedload, load_only, selectinload
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from itertools import count
 
 from app.api.deps import LobbyIdentity
+from app.config import REMATCH_SECONDS, settings
 from app.core.errors import ServiceError
 from app.models.game import GameStatus
-from app.models.lobby import Lobby, LobbyPlayer
-from app.models.lobby_auction import LobbyAuctionBid, LobbyAuctionLot
-from app.models.lobby_round import LobbyRound, LobbyWordSubmission
 from app.schemas.lobby import (
-    CreateLobbyRequest, LobbyAuctionDto, LobbyBuildingDto, LobbyPlayerDto, LobbyResultsDto,
-    LobbyRoom, LobbySettings, LobbySummary, LotResult,
+    AuctionLotDto, CreateLobbyRequest, LobbyAuctionDto, LobbyBuildingDto, LobbyPlayerDto,
+    LobbyRoom, LobbySummary, LotResult,
 )
-from app.services.lobby_auction import latest_lot
-from app.services.lobby_rounds import (
-    advance_due, complete_building, current_round, db_now, inventory, restore_round,
-    start_round, validate_words,
-)
+from app.services.lobby_auction import inventory, minimum_bid, reserved_coins
+from app.services.lobby_rematch import can_claim, can_create, decline_rematch, rematch_view
+from app.services.lobby_rounds import advance_due, complete_building, start_round, validate_words
+from app.services.lobby_state import Lobby, Player, Rematch
 from app.util.word_bank import default_words
 
 
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 LIST_LIMIT = 50
+rooms: dict[str, Lobby] = {}
+memberships: dict[str, str] = {}
+room_ids = count(1)
+player_ids = count(1)
+
+
+def server_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def normalize_code(code: str) -> str:
@@ -35,21 +40,26 @@ def normalize_code(code: str) -> str:
     return normalized
 
 
-def player_for(players: list[LobbyPlayer], actor: LobbyIdentity) -> LobbyPlayer | None:
-    return next((player for player in players if player.actor_key == actor.key), None)
+def player_for(lobby: Lobby, actor: LobbyIdentity) -> Player | None:
+    return next((player for player in lobby.players if player.actor_key == actor.key), None)
 
 
-def require_player(players: list[LobbyPlayer], actor: LobbyIdentity) -> LobbyPlayer:
-    player = player_for(players, actor)
+def require_player(lobby: Lobby, actor: LobbyIdentity) -> Player:
+    player = player_for(lobby, actor)
     if player is None:
         raise ServiceError("Вы не участник этой партии", 403)
     return player
 
 
-def require_host(players: list[LobbyPlayer], actor: LobbyIdentity) -> None:
-    player = require_player(players, actor)
-    if player is not next(member for member in players if member.actor_key is not None):
+def host_for(lobby: Lobby) -> Player:
+    return next(player for player in lobby.players if player.actor_key is not None)
+
+
+def require_host(lobby: Lobby, actor: LobbyIdentity) -> Player:
+    player = require_player(lobby, actor)
+    if player is not host_for(lobby):
         raise ServiceError("Это действие доступно только создателю", 403)
+    return player
 
 
 def require_waiting(lobby: Lobby) -> None:
@@ -57,336 +67,415 @@ def require_waiting(lobby: Lobby) -> None:
         raise ServiceError("Партия уже началась")
 
 
-def room_view(lobby: Lobby, players: list[LobbyPlayer], actor: LobbyIdentity) -> LobbyRoom:
-    member = require_player(players, actor)
-    return LobbyRoom(
-        id=lobby.id,
-        code=lobby.code,
-        status=lobby.status,
-        current_round=lobby.current_round,
-        creator_id=next(p.id for p in players if p.actor_key is not None),
-        my_player_id=member.id,
-        settings=LobbySettings.model_validate(lobby),
-        word_count=len(lobby.words),
-        players=[
-            LobbyPlayerDto(
-                id=p.id, nick=p.nick, ready=p.ready, balance=p.balance,
-                turn_position=p.turn_position, left=p.actor_key is None,
-            )
-            for p in players
-        ],
-    )
-
-
-async def locked_room(session: AsyncSession, code: str) -> tuple[Lobby, list[LobbyPlayer]]:
-    lobby = await session.scalar(
-        select(Lobby).where(Lobby.code == normalize_code(code)).with_for_update()
-        .execution_options(populate_existing=True)
-    )
+def find_room(code: str) -> Lobby:
+    lobby = rooms.get(normalize_code(code))
     if lobby is None:
         raise ServiceError("Лобби не найдено", 404)
-    players = await session.scalars(
-        select(LobbyPlayer).where(LobbyPlayer.lobby_id == lobby.id).order_by(LobbyPlayer.id)
-        .execution_options(populate_existing=True)
-    )
-    return lobby, list(players)
+    return lobby
 
 
-async def add_player(session: AsyncSession, lobby: Lobby, actor: LobbyIdentity) -> LobbyPlayer:
-    player = await session.scalar(
-        insert(LobbyPlayer)
-        .values(lobby_id=lobby.id, account_id=actor.account_id, actor_key=actor.key,
-                nick=actor.nick, balance=lobby.starting_coins)
-        .on_conflict_do_nothing(index_elements=[LobbyPlayer.actor_key])
-        .returning(LobbyPlayer)
-    )
-    if player is None:
+@asynccontextmanager
+async def locked_room(code: str) -> AsyncIterator[Lobby]:
+    lobby = find_room(code)
+    async with lobby.lock:
+        if rooms.get(lobby.code) is not lobby:
+            raise ServiceError("Лобби не найдено", 404)
+        yield lobby
+
+
+def add_player(lobby: Lobby, actor: LobbyIdentity, avatar_url: str | None = None) -> Player:
+    if actor.key in memberships:
         raise ServiceError("Сначала нужно выйти из текущей партии")
+    player = Player(
+        next(player_ids), actor.key, actor.key, actor.account_id, actor.nick, lobby.settings.starting_coins,
+        avatar_url=avatar_url,
+    )
+    lobby.players.append(player)
+    memberships[actor.key] = lobby.code
     return player
 
 
-async def list_lobbies(session: AsyncSession, actor: LobbyIdentity) -> list[LobbySummary]:
-    own_lobby = (
-        select(LobbyPlayer.lobby_id).where(LobbyPlayer.actor_key == actor.key).scalar_subquery()
-    )
-    is_own = Lobby.id == own_lobby
-    result = await session.scalars(
-        select(Lobby)
-        .where(or_(Lobby.status == GameStatus.LOBBY, is_own))
-        .order_by(is_own.desc().nulls_last(), Lobby.id.desc())
-        .limit(LIST_LIMIT)
-        .options(
-            load_only(Lobby.id, Lobby.code, Lobby.status, Lobby.max_players),
-            selectinload(Lobby.players).load_only(LobbyPlayer.id, LobbyPlayer.nick, LobbyPlayer.actor_key),
-        )
-    )
-    summaries = []
-    for lobby in result:
-        active = [player for player in lobby.players if player.actor_key is not None]
-        if active:
-            summaries.append(LobbySummary(
-                code=lobby.code, status=lobby.status, creator_nick=active[0].nick,
-                player_count=len(active), max_players=lobby.max_players,
-                is_member=player_for(active, actor) is not None,
-            ))
-    return summaries
+def remove_room(lobby: Lobby) -> None:
+    rooms.pop(lobby.code)
+    for player in lobby.players:
+        if player.actor_key is not None and memberships.get(player.actor_key) == lobby.code:
+            memberships.pop(player.actor_key, None)
 
 
-async def read_room(session: AsyncSession, actor: LobbyIdentity, code: str) -> LobbyRoom:
-    own_player_id = select(LobbyPlayer.id).where(LobbyPlayer.actor_key == actor.key).scalar_subquery()
-    latest_lot_id = (
-        select(LobbyAuctionLot.id)
-        .where(LobbyAuctionLot.lobby_id == Lobby.id, LobbyAuctionLot.round_number == Lobby.current_round)
-        .order_by(LobbyAuctionLot.number.desc())
-        .limit(1)
-        .correlate(Lobby)
-        .scalar_subquery()
+def room_view(lobby: Lobby, member: Player) -> LobbyRoom:
+    round_ = lobby.round
+    now = server_now()
+    lobby.last_seen_at = now
+    room = LobbyRoom(
+        id=lobby.id, code=lobby.code, status=lobby.status,
+        current_round=round_.number if round_ else 0,
+        creator_id=host_for(lobby).id, my_player_id=member.id, settings=lobby.settings, word_count=len(lobby.words),
+        players=[
+            LobbyPlayerDto(
+                id=p.id, nick=p.nick, ready=p.ready, balance=p.balance,
+                turn_position=p.turn_position, left=p.actor_key is None, avatar_url=p.avatar_url,
+            )
+            for p in lobby.players
+        ],
     )
-    rows = await session.execute(
-        select(
-            Lobby, LobbyRound, LobbyAuctionLot, LobbyAuctionBid.amount,
-            LobbyWordSubmission, func.statement_timestamp(),
-        )
-        .outerjoin(LobbyRound, and_(LobbyRound.lobby_id == Lobby.id, LobbyRound.number == Lobby.current_round))
-        .outerjoin(LobbyAuctionLot, and_(Lobby.status == GameStatus.AUCTION, LobbyAuctionLot.id == latest_lot_id))
-        .outerjoin(LobbyAuctionBid, and_(
-            LobbyAuctionBid.lot_id == LobbyAuctionLot.id, LobbyAuctionBid.player_id == own_player_id,
-        ))
-        .outerjoin(LobbyWordSubmission, and_(
-            Lobby.status == GameStatus.BUILDING, LobbyWordSubmission.lobby_id == Lobby.id,
-            LobbyWordSubmission.round_number == Lobby.current_round,
-            LobbyWordSubmission.player_id == own_player_id,
-        ))
-        .where(Lobby.code == normalize_code(code))
-        .options(joinedload(Lobby.players))
-        .execution_options(populate_existing=True)
-    )
-    row = rows.unique().one_or_none()
-    if row is None:
-        raise ServiceError("Лобби не найдено", 404)
-    lobby, round_, lot, my_bid, submission, server_time = row
-    room = room_view(lobby, lobby.players, actor)
-
     if round_ is None:
         return room
-    if round_.results is not None:
-        room.results = LobbyResultsDto(
-            **round_.results, ends_at=round_.phase_ends_at, server_time=server_time if round_.phase_ends_at else None
-        )
+    if lobby.status in (GameStatus.ROUND_RESULTS, GameStatus.FINISHED):
+        room.results = round_.results.model_copy(update={
+            "ends_at": round_.phase_ends_at,
+            "server_time": now if round_.phase_ends_at else None,
+            "round_scores": lobby.round_scores if lobby.status == GameStatus.FINISHED else [],
+            "report_id": lobby.match_id if lobby.status == GameStatus.FINISHED else None,
+        })
+        if lobby.status == GameStatus.FINISHED:
+            room.rematch = rematch_view(lobby, member, memberships.get(member.actor_key), now)
         return room
 
-    closed = select(LobbyAuctionLot).where(
-        LobbyAuctionLot.lobby_id == lobby.id, LobbyAuctionLot.round_number == round_.number,
-        LobbyAuctionLot.closed_at.is_not(None),
-    )
-    if lot is not None:
-        closed = closed.where(LobbyAuctionLot.number < lot.number)
-    closed_lots = await session.scalars(closed.order_by(LobbyAuctionLot.number))
     names = {player.id: player.nick for player in lobby.players}
     history = [
         LotResult(
-            number=item.number, letter=item.letter, winner_player_id=item.winner_player_id,
-            winner_nick=names.get(item.winner_player_id), winning_amount=item.winning_amount,
+            number=lot.number, letter=lot.letter, winner_player_id=lot.winner_player_id,
+            winner_nick=names.get(lot.winner_player_id), winning_amount=lot.winning_amount,
         )
-        for item in closed_lots
+        for lot in round_.lots if lot.closed
     ]
-    letters = [item.letter for item in history if item.winner_player_id == room.my_player_id]
-    if lot is not None:
+    if lobby.status == GameStatus.AUCTION:
+        reserved = reserved_coins(round_, member.id)
         room.auction = LobbyAuctionDto(
-            id=lot.id, number=lot.number, lot_count=len(round_.letters), letter=lot.letter,
-            ends_at=lot.ends_at, server_time=server_time, my_bid=my_bid, my_letters=letters, closed_lots=history,
+            ends_at=round_.phase_ends_at, server_time=now, lot_count=len(round_.letters),
+            lots=[
+                AuctionLotDto(
+                    id=lot.id, number=lot.number, letter=lot.letter,
+                    min_bid=minimum_bid(lot.letter, lobby.settings.minimum_bid),
+                    my_bid=lot.bids.get(member.id), closed=lot.closed,
+                )
+                for lot in round_.lots
+            ],
+            available_coins=member.balance - reserved, reserved_coins=reserved, closed_lots=history,
         )
     elif lobby.status == GameStatus.BUILDING:
         room.building = LobbyBuildingDto(
-            ends_at=round_.phase_ends_at, server_time=server_time, letters=letters,
-            word_bank=lobby.words, submitted_words=submission.words if submission else None, closed_lots=history,
+            ends_at=round_.phase_ends_at, server_time=now, letters=inventory(round_, member.id),
+            word_bank=lobby.words, submitted_words=round_.submissions.get(member.id), closed_lots=history,
         )
     return room
 
 
-async def get_room(session: AsyncSession, actor: LobbyIdentity, code: str) -> LobbyRoom:
-    room = await read_room(session, actor, code)
-    if room.status == GameStatus.AUCTION and room.auction is None:
-        lobby, players = await locked_room(session, code)
-        require_player(players, actor)
-        if lobby.status == GameStatus.AUCTION:
-            await restore_round(session, lobby)
-        await session.commit()
-        return await read_room(session, actor, code)
-    return room
+def summarize(lobby: Lobby, is_member: bool) -> LobbySummary:
+    return LobbySummary(
+        code=lobby.code, status=lobby.status, creator_nick=host_for(lobby).nick,
+        player_count=sum(player.actor_key is not None for player in lobby.players),
+        max_players=lobby.settings.max_players, is_member=is_member,
+    )
 
 
-async def create_lobby(
-    session: AsyncSession, actor: LobbyIdentity, request: CreateLobbyRequest
-) -> LobbyRoom:
+def list_lobbies(actor: LobbyIdentity) -> list[LobbySummary]:
+    own = memberships.get(actor.key)
+    summaries = [summarize(rooms[own], True)] if own else []
+    for lobby in reversed(rooms.values()):
+        if len(summaries) == LIST_LIMIT:
+            break
+        if lobby.status == GameStatus.LOBBY and lobby.code != own:
+            summaries.append(summarize(lobby, False))
+    return summaries
+
+
+def get_room(actor: LobbyIdentity, code: str) -> LobbyRoom:
+    lobby = find_room(code)
+    return room_view(lobby, require_player(lobby, actor))
+
+
+def player_in_room(actor: LobbyIdentity, code: str, player_id: int) -> Player:
+    lobby = find_room(code)
+    require_player(lobby, actor)
+    player = next((p for p in lobby.players if p.id == player_id), None)
+    if player is None:
+        raise ServiceError("Участник не найден", 404)
+    return player
+
+
+def update_avatar(actor: LobbyIdentity, avatar_url: str) -> None:
+    code = memberships.get(actor.key)
+    lobby = rooms.get(code) if code else None
+    player = player_for(lobby, actor) if lobby else None
+    if player:
+        player.avatar_url = avatar_url
+
+
+def new_room(request: CreateLobbyRequest) -> Lobby:
+    words = request.words or default_words()
+    if min(map(len, words)) > settings.game_letters_per_auction:
+        raise ServiceError(
+            f"В банке должно быть хотя бы одно слово не длиннее {settings.game_letters_per_auction} букв", 400
+        )
     for _ in range(8):
         code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(6))
-        lobby = await session.scalar(
-            insert(Lobby)
-            .values(code=code, words=request.words or default_words(), **request.settings.model_dump())
-            .on_conflict_do_nothing(index_elements=[Lobby.code])
-            .returning(Lobby)
-        )
-        if lobby is not None:
-            player = await add_player(session, lobby, actor)
-            await session.commit()
-            return room_view(lobby, [player], actor)
+        if code not in rooms:
+            return Lobby(next(room_ids), code, request.settings, words, server_now())
     raise ServiceError("Не удалось выдать код. Попробуйте ещё раз", 503)
 
 
-async def join_lobby(session: AsyncSession, actor: LobbyIdentity, code: str) -> LobbyRoom:
-    lobby, players = await locked_room(session, code)
-    if player_for(players, actor) is None:
+def create_lobby(actor: LobbyIdentity, request: CreateLobbyRequest, avatar_url: str | None = None) -> LobbyRoom:
+    lobby = new_room(request)
+    player = add_player(lobby, actor, avatar_url)
+    rooms[lobby.code] = lobby
+    return room_view(lobby, player)
+
+
+async def join_lobby(actor: LobbyIdentity, code: str, avatar_url: str | None = None) -> LobbyRoom:
+    async with locked_room(code) as lobby:
+        player = player_for(lobby, actor)
+        if player is None:
+            require_waiting(lobby)
+            if len(lobby.players) >= lobby.settings.max_players:
+                raise ServiceError("В этом лобби нет свободных мест")
+            player = add_player(lobby, actor, avatar_url)
+        return room_view(lobby, player)
+
+
+async def set_ready(actor: LobbyIdentity, code: str, ready: bool) -> LobbyRoom:
+    async with locked_room(code) as lobby:
+        player = require_player(lobby, actor)
         require_waiting(lobby)
-        if len(players) >= lobby.max_players:
-            raise ServiceError("В этом лобби нет свободных мест")
-        players.append(await add_player(session, lobby, actor))
-    await session.commit()
-    if lobby.status != GameStatus.LOBBY:
-        return await get_room(session, actor, code)
-    return room_view(lobby, players, actor)
+        player.ready = ready
+        return room_view(lobby, player)
 
 
-async def set_ready(
-    session: AsyncSession, actor: LobbyIdentity, code: str, ready: bool
-) -> LobbyRoom:
-    lobby, players = await locked_room(session, code)
-    player = require_player(players, actor)
-    require_waiting(lobby)
-    player.ready = ready
-    await session.commit()
-    return room_view(lobby, players, actor)
+async def remove_player(actor: LobbyIdentity, code: str, player_id: int) -> LobbyRoom:
+    async with locked_room(code) as lobby:
+        host = require_host(lobby, actor)
+        require_waiting(lobby)
+        player = next((p for p in lobby.players if p.id == player_id), None)
+        if player is None:
+            raise ServiceError("Участник не найден", 404)
+        if player is host:
+            raise ServiceError("Создатель не может исключить себя")
+        lobby.players.remove(player)
+        memberships.pop(player.actor_key, None)
+        return room_view(lobby, host)
 
 
-async def remove_player(
-    session: AsyncSession, actor: LobbyIdentity, code: str, player_id: int
-) -> LobbyRoom:
-    lobby, players = await locked_room(session, code)
-    require_host(players, actor)
-    require_waiting(lobby)
-    player = next((p for p in players if p.id == player_id), None)
-    if player is None:
-        raise ServiceError("Участник не найден", 404)
-    if player.actor_key == actor.key:
-        raise ServiceError("Создатель не может исключить себя")
-    await session.delete(player)
-    await session.commit()
-    return room_view(lobby, [p for p in players if p is not player], actor)
+async def start_game(actor: LobbyIdentity, code: str) -> LobbyRoom:
+    async with locked_room(code) as lobby:
+        host = require_host(lobby, actor)
+        if lobby.status == GameStatus.AUCTION:
+            return room_view(lobby, host)
+        require_waiting(lobby)
+        if len(lobby.players) < 2 or any(not player.ready for player in lobby.players):
+            raise ServiceError("Нужны хотя бы два игрока. Все должны подтвердить готовность")
+        order = lobby.players.copy()
+        if lobby.settings.player_order == "random":
+            secrets.SystemRandom().shuffle(order)
+        for position, player in enumerate(order, start=1):
+            player.turn_position = position
+        start_round(lobby, 1, server_now())
+        return room_view(lobby, host)
 
 
-async def start_game(session: AsyncSession, actor: LobbyIdentity, code: str) -> LobbyRoom:
-    lobby, players = await locked_room(session, code)
-    require_host(players, actor)
-    if lobby.status == GameStatus.AUCTION:
-        await restore_round(session, lobby)
-        await session.commit()
-        return await read_room(session, actor, code)
-    require_waiting(lobby)
-    if len(players) < 2 or any(not p.ready for p in players):
-        raise ServiceError("Нужны хотя бы два игрока. Все должны подтвердить готовность")
-    order = players.copy()
-    if lobby.player_order == "random":
-        secrets.SystemRandom().shuffle(order)
-    for position, player in enumerate(order, start=1):
-        player.turn_position = position
-    start_round(session, lobby, 1, await db_now(session))
-    await session.commit()
-    return await read_room(session, actor, code)
+async def change_bid(actor: LobbyIdentity, code: str, lot_id: int, amount: int | None) -> LobbyRoom:
+    async with locked_room(code) as lobby:
+        player = require_player(lobby, actor)
+        if lobby.status != GameStatus.AUCTION:
+            raise ServiceError("Ставку можно сделать во время аукциона")
+        round_ = lobby.round
+        now = server_now()
+        if round_.phase_ends_at <= now:
+            await advance_due(lobby, now)
+            raise ServiceError("Приём ставок завершён")
+        lot = next((item for item in round_.lots if item.id == lot_id and not item.closed), None)
+        if lot is None:
+            raise ServiceError("Этот лот уже недоступен")
+
+        if amount is None:
+            lot.bids.pop(player.id, None)
+        else:
+            minimum = minimum_bid(lot.letter, lobby.settings.minimum_bid)
+            if amount < minimum:
+                raise ServiceError(f"Минимальная ставка для этой буквы: {minimum}", 400)
+            reserved_elsewhere = reserved_coins(round_, player.id) - lot.bids.get(player.id, 0)
+            if reserved_elsewhere + amount > player.balance:
+                raise ServiceError("На эту ставку не хватает свободных монет", 400)
+            lot.bids[player.id] = amount
+        return room_view(lobby, player)
 
 
-async def submit_bid(
-    session: AsyncSession, actor: LobbyIdentity, code: str, lot_id: int, amount: int
-) -> LobbyRoom:
-    lobby, players = await locked_room(session, code)
-    player = require_player(players, actor)
-    if lobby.status != GameStatus.AUCTION:
-        raise ServiceError("Ставку можно сделать во время аукциона")
-    lot = await latest_lot(session, lobby)
-    round_ = await current_round(session, lobby)
-    if lot is None or round_ is None or lot.id != lot_id:
-        raise ServiceError("Этот лот уже недоступен")
-    now = await db_now(session)
-    if lot.closed_at is not None or lot.ends_at <= now:
-        if await advance_due(session, lobby, round_, now):
-            await session.commit()
-        raise ServiceError("Приём ставок завершён")
-    if not 1 <= amount <= player.balance:
-        raise ServiceError("Ставка должна быть в пределах доступного баланса", 400)
-
-    await session.execute(
-        insert(LobbyAuctionBid).values(lot_id=lot.id, player_id=player.id, amount=amount)
-        .on_conflict_do_update(index_elements=[LobbyAuctionBid.lot_id, LobbyAuctionBid.player_id],
-                               set_={"amount": amount})
-    )
-    await session.commit()
-    return await read_room(session, actor, code)
+async def submit_words(actor: LobbyIdentity, code: str, round_number: int, words: list[str]) -> LobbyRoom:
+    async with locked_room(code) as lobby:
+        player = require_player(lobby, actor)
+        round_ = lobby.round
+        if lobby.status != GameStatus.BUILDING or round_ is None or round_.number != round_number:
+            raise ServiceError("Приём слов для этого раунда закрыт")
+        now = server_now()
+        if round_.results is not None or now >= round_.phase_ends_at:
+            await complete_building(lobby, round_, now)
+            raise ServiceError("Время сборки слов закончилось")
+        if player.id in round_.submissions:
+            raise ServiceError("Слова уже отправлены")
+        round_.submissions[player.id] = validate_words(words, lobby.words, inventory(round_, player.id))
+        await complete_building(lobby, round_, now)
+        return room_view(lobby, player)
 
 
-async def submit_words(
-    session: AsyncSession, actor: LobbyIdentity, code: str, round_number: int, words: list[str]
-) -> LobbyRoom:
-    lobby, players = await locked_room(session, code)
-    player = require_player(players, actor)
-    round_ = await current_round(session, lobby)
-    if lobby.status != GameStatus.BUILDING or round_ is None or round_.number != round_number:
-        raise ServiceError("Приём слов для этого раунда закрыт")
-    now = await db_now(session)
-    if now >= round_.phase_ends_at:
-        await complete_building(session, lobby, round_, now)
-        await session.commit()
-        raise ServiceError("Время сборки слов закончилось")
-    existing = await session.scalar(select(LobbyWordSubmission.id).where(
-        LobbyWordSubmission.lobby_id == lobby.id, LobbyWordSubmission.round_number == round_number,
-        LobbyWordSubmission.player_id == player.id,
-    ))
-    if existing is not None:
-        raise ServiceError("Слова уже отправлены")
-    letters = await inventory(session, round_)
-    normalized = validate_words(words, lobby.words, letters.get(player.id, []))
-    session.add(LobbyWordSubmission(
-        lobby_id=lobby.id, round_number=round_number, player_id=player.id, words=normalized
-    ))
-    await complete_building(session, lobby, round_, now)
-    await session.commit()
-    return await read_room(session, actor, code)
+async def next_round(actor: LobbyIdentity, code: str, round_number: int) -> LobbyRoom:
+    async with locked_room(code) as lobby:
+        host = require_host(lobby, actor)
+        if lobby.status != GameStatus.ROUND_RESULTS or lobby.round.number != round_number:
+            raise ServiceError("Этот раунд уже недоступен")
+        start_round(lobby, round_number + 1, server_now())
+        return room_view(lobby, host)
 
 
-async def next_round(session: AsyncSession, actor: LobbyIdentity, code: str, round_number: int) -> LobbyRoom:
-    lobby, players = await locked_room(session, code)
-    require_host(players, actor)
-    if lobby.status != GameStatus.ROUND_RESULTS or lobby.current_round != round_number:
-        raise ServiceError("Этот раунд уже недоступен")
-    start_round(session, lobby, round_number + 1, await db_now(session))
-    await session.commit()
-    return await read_room(session, actor, code)
+def require_rematch(lobby: Lobby) -> Rematch:
+    if lobby.rematch is None:
+        raise ServiceError("Повтор доступен после завершения партии")
+    return lobby.rematch
 
 
-async def leave_lobby(session: AsyncSession, actor: LobbyIdentity, code: str | None = None) -> None:
+def move_player(player: Player, destination: Lobby) -> None:
+    key = player.actor_key
+    memberships.pop(key, None)
+    add_player(destination, LobbyIdentity(key, player.nick, player.account_id), player.avatar_url)
+
+
+async def accept_rematch(actor: LobbyIdentity, code: str) -> LobbyRoom:
+    async with locked_room(code) as lobby:
+        player = require_player(lobby, actor)
+        rematch = require_rematch(lobby)
+        current = memberships.get(actor.key)
+        if rematch.next_code and current == rematch.next_code:
+            return room_view(lobby, player)
+        now = server_now()
+        if current != lobby.code or now >= rematch.expires_at:
+            raise ServiceError("Время для повторной игры вышло")
+        if rematch.next_code:
+            async with locked_room(rematch.next_code) as destination:
+                if server_now() >= rematch.expires_at:
+                    raise ServiceError("Время для повторной игры вышло")
+                require_waiting(destination)
+                if len(destination.players) >= destination.settings.max_players:
+                    raise ServiceError("В новом лобби нет свободных мест")
+                move_player(player, destination)
+        elif rematch.waiting_ends_at is None:
+            rematch.waiting_ends_at = now + timedelta(seconds=REMATCH_SECONDS)
+        rematch.declined.discard(player.id)
+        rematch.accepted.add(player.id)
+        return room_view(lobby, player)
+
+
+async def cancel_rematch(actor: LobbyIdentity, code: str) -> LobbyRoom:
+    async with locked_room(code) as lobby:
+        player = require_player(lobby, actor)
+        rematch = require_rematch(lobby)
+        if memberships.get(actor.key) == lobby.code:
+            decline_rematch(rematch, player.id)
+        return room_view(lobby, player)
+
+
+async def claim_rematch(actor: LobbyIdentity, code: str) -> LobbyRoom:
+    async with locked_room(code) as lobby:
+        player = require_player(lobby, actor)
+        rematch = require_rematch(lobby)
+        now = server_now()
+        if memberships.get(actor.key) != lobby.code or not can_claim(rematch, player, now):
+            raise ServiceError("Пока нельзя стать лидером")
+        rematch.leader_id = player.id
+        rematch.waiting_ends_at = now + timedelta(seconds=REMATCH_SECONDS)
+        return room_view(lobby, player)
+
+
+async def create_rematch_lobby(actor: LobbyIdentity, code: str, request: CreateLobbyRequest) -> LobbyRoom:
+    async with locked_room(code) as lobby:
+        player = require_player(lobby, actor)
+        rematch = require_rematch(lobby)
+        if rematch.next_code and memberships.get(actor.key) == rematch.next_code:
+            return get_room(actor, rematch.next_code)
+        if memberships.get(actor.key) != lobby.code or not can_create(rematch, player, server_now()):
+            raise ServiceError("Создать лобби может только текущий лидер")
+        joining = [
+            member for member in lobby.players
+            if member is not player and member.id in rematch.accepted and memberships.get(member.actor_key) == lobby.code
+        ]
+        if len(joining) + 1 > request.settings.max_players:
+            raise ServiceError("Выберите больше мест для игроков, согласившихся на повтор")
+        destination = new_room(request)
+        move_player(player, destination)
+        for member in joining:
+            move_player(member, destination)
+        rooms[destination.code] = destination
+        rematch.next_code = destination.code
+        return room_view(destination, destination.players[0])
+
+
+async def leave_lobby(actor: LobbyIdentity, code: str | None = None) -> None:
     if code is None:
-        code = await session.scalar(
-            select(Lobby.code).join(LobbyPlayer).where(LobbyPlayer.actor_key == actor.key)
-        )
+        code = memberships.get(actor.key)
     if code is None:
         return
     try:
-        lobby, players = await locked_room(session, code)
+        async with locked_room(code) as lobby:
+            player = player_for(lobby, actor)
+            if player is None or memberships.get(actor.key) != lobby.code:
+                return
+            if lobby.rematch:
+                decline_rematch(lobby.rematch, player.id)
+            round_ = lobby.round
+            saving_results = lobby.status == GameStatus.BUILDING and round_.results is not None
+            if not saving_results and not any(p is not player and p.actor_key is not None for p in lobby.players):
+                remove_room(lobby)
+                return
+            now = server_now()
+            if lobby.status in (GameStatus.AUCTION, GameStatus.BUILDING):
+                await advance_due(lobby, now)
+            memberships.pop(actor.key, None)
+            if lobby.status == GameStatus.LOBBY:
+                lobby.players.remove(player)
+            else:
+                player.actor_key = None
+                if lobby.status == GameStatus.BUILDING:
+                    await complete_building(lobby, round_, now)
     except ServiceError as error:
         if error.status_code != 404:
             raise
-        return
-    player = player_for(players, actor)
-    if player is None:
-        return
-    if not any(p is not player and p.actor_key is not None for p in players):
-        await session.delete(lobby)
-    elif lobby.status == GameStatus.LOBBY:
-        await session.delete(player)
-    else:
-        round_ = await current_round(session, lobby)
-        now = await db_now(session)
-        if round_ is not None and lobby.status in (GameStatus.AUCTION, GameStatus.BUILDING):
-            await advance_due(session, lobby, round_, now)
-        player.actor_key = None
-        if round_ is not None and lobby.status == GameStatus.BUILDING:
-            await complete_building(session, lobby, round_, now)
-    await session.commit()
+
+
+def expired(lobby: Lobby, now: datetime) -> bool:
+    if lobby.finished_at is not None:
+        return now >= lobby.finished_at + timedelta(seconds=settings.game_summary_seconds)
+    if lobby.status == GameStatus.BUILDING and lobby.round.results is not None:
+        return False
+    timeout = settings.lobby_idle_seconds if lobby.status == GameStatus.LOBBY else settings.game_idle_seconds
+    return now >= lobby.last_seen_at + timedelta(seconds=timeout)
+
+
+async def advance_room(lobby: Lobby) -> bool:
+    async with lobby.lock:
+        if rooms.get(lobby.code) is not lobby:
+            return False
+        now = server_now()
+        if expired(lobby, now):
+            remove_room(lobby)
+            return True
+        return await advance_due(lobby, now)
+
+
+def needs_maintenance(lobby: Lobby, now: datetime) -> bool:
+    if expired(lobby, now):
+        return True
+    if lobby.round is None:
+        return False
+    next_at = lobby.round.phase_ends_at
+    if lobby.status == GameStatus.BUILDING and lobby.round.stats_retry_at:
+        next_at = lobby.round.stats_retry_at
+    return next_at is not None and next_at <= now
+
+
+async def advance_due_rooms() -> int:
+    now = server_now()
+    due = [lobby for lobby in rooms.values() if needs_maintenance(lobby, now)]
+    return sum(await asyncio.gather(*(advance_room(lobby) for lobby in due)))
+
+
+async def run_rounds() -> None:
+    while True:
+        await advance_due_rooms()
+        await asyncio.sleep(0.5)

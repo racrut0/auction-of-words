@@ -1,6 +1,7 @@
 from sqlalchemy import JSON, ForeignKey, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from app.config import DEFAULT_AUCTION_GROUP_SECONDS
 from app.database import Base
 from app.models.game import GameStatus
 
@@ -15,6 +16,7 @@ class Lobby(Base):
     max_players: Mapped[int]
     starting_coins: Mapped[int]
     rounds: Mapped[int]
+    auction_group_seconds: Mapped[int] = mapped_column(server_default=str(DEFAULT_AUCTION_GROUP_SECONDS))
     player_order: Mapped[str] = mapped_column(String(8))
     letter_penalty: Mapped[int]
     words: Mapped[list[str]] = mapped_column(JSON)
