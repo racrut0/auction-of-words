@@ -1,6 +1,24 @@
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+
 import pytest
+from sqlalchemy import select
+
+from app.config import settings
+from app.database import SessionLocal
+from app.models.user import User
+from app.services import mail
 
 DEFAULT_PASSWORD = "demo1234"
+
+@pytest.fixture
+def reset_mail(monkeypatch):
+    sent = []
+    monkeypatch.setattr(settings, "smtp_host", "mail.test")
+    monkeypatch.setattr(settings, "smtp_from", "game@example.com")
+    monkeypatch.setattr(settings, "smtp_username", "")
+    monkeypatch.setattr(mail, "send_password_reset", lambda email, token: sent.append((email, token)))
+    return sent
 
 
 async def register(
@@ -109,7 +127,7 @@ async def test_confirm_email(client):
     assert profile.json()["emailConfirmed"] is True
 
 
-async def test_resend_confirmation_and_forgot_password(client):
+async def test_resend_confirmation_and_forgot_password(client, reset_mail):
     registered = (await register(client)).json()
 
     resent = await client.post(
@@ -122,28 +140,40 @@ async def test_resend_confirmation_and_forgot_password(client):
         "/api/auth/forgot-password", json={"email": "alice@example.com"}
     )
     assert forgot.status_code == 200
-    assert forgot.json()["token"]
+    assert "token" not in forgot.json()
+    assert len(reset_mail) == 1
+    assert reset_mail[0][0] == "alice@example.com"
 
     unknown = await client.post(
         "/api/auth/forgot-password", json={"email": "nobody@example.com"}
     )
     assert unknown.status_code == 200
-    assert unknown.json()["token"] is None
+    assert unknown.json() == forgot.json()
+
+    repeated = await client.post(
+        "/api/auth/forgot-password", json={"email": "alice@example.com"}
+    )
+    assert repeated.json() == forgot.json()
+    assert len(reset_mail) == 1
 
 
-async def test_reset_password(client):
+async def test_reset_password(client, reset_mail):
     await register(client)
-    forgot = (
-        await client.post(
-            "/api/auth/forgot-password", json={"email": "alice@example.com"}
-        )
-    ).json()
+    forgot = await client.post(
+        "/api/auth/forgot-password", json={"email": "alice@example.com"}
+    )
+    assert forgot.status_code == 200
+    token = reset_mail[0][1]
 
     response = await client.post(
         "/api/auth/reset-password",
-        json={"token": forgot["token"], "password": "new-pass"},
+        json={"token": token, "password": "new-pass"},
     )
     assert response.status_code == 200
+    reused = await client.post(
+        "/api/auth/reset-password", json={"token": token, "password": "other-pass"}
+    )
+    assert reused.status_code == 400
 
     old_login = await client.post(
         "/api/auth/login", json={"username": "alice", "password": DEFAULT_PASSWORD}
@@ -153,6 +183,47 @@ async def test_reset_password(client):
     )
     assert old_login.status_code == 401
     assert new_login.status_code == 200
+
+
+async def test_reset_password_requires_configured_mail(client, monkeypatch):
+    monkeypatch.setattr(settings, "smtp_host", "")
+    response = await client.post(
+        "/api/auth/forgot-password", json={"email": "alice@example.com"}
+    )
+    assert response.status_code == 503
+
+
+async def test_expired_reset_token_is_rejected(client, reset_mail):
+    await register(client)
+    await client.post("/api/auth/forgot-password", json={"email": "alice@example.com"})
+    token = reset_mail[0][1]
+
+    async with SessionLocal() as session:
+        user = await session.scalar(select(User).where(User.username == "alice"))
+        assert user.reset_token == sha256(token.encode()).hexdigest()
+        user.reset_token_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        await session.commit()
+
+    response = await client.post(
+        "/api/auth/reset-password", json={"token": token, "password": "new-pass"}
+    )
+    assert response.status_code == 400
+    assert (await client.post("/api/auth/login", json={"username": "alice", "password": DEFAULT_PASSWORD})).status_code == 200
+
+
+async def test_changing_email_invalidates_reset_link(client, reset_mail):
+    registered = (await register(client)).json()
+    await client.post("/api/auth/forgot-password", json={"email": "alice@example.com"})
+    token = reset_mail[0][1]
+    changed = await client.put(
+        "/api/profile/email", json={"email": "new@example.com"},
+        headers={"Authorization": f"Bearer {registered['token']}"},
+    )
+    assert changed.status_code == 200
+    response = await client.post(
+        "/api/auth/reset-password", json={"token": token, "password": "new-pass"}
+    )
+    assert response.status_code == 400
 
 
 async def test_profile_requires_auth(client):

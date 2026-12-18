@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { getGuestProfile } from "../data/profile.js";
 import { changeProfileEmail, getProfile } from "../services/account.js";
 import { validateEmail } from "../validation.js";
+import MatchHistory from "./MatchHistory.jsx";
 import ProfilePhoto from "./ProfilePhoto.jsx";
 import ProfileStatistics from "./ProfileStatistics.jsx";
 
@@ -92,8 +93,8 @@ export default function ProfilePage({ user, signingOut, onLogout, onBack }) {
   }
 
   const actions = (
-    <div className="profile-actions">
-      <button className="btn btn-soft" type="button" onClick={onBack}>← В лобби</button>
+    <div className="navigation-actions" role="group" aria-label="Действия в профиле">
+      <button className="btn btn-return" type="button" onClick={onBack}>Вернуться в лобби</button>
       <button className="btn btn-danger" type="button" onClick={onLogout} disabled={signingOut}>
         {signingOut ? "Выход…" : loadError?.status === 401 ? "Войти снова" : "Выйти"}
       </button>
@@ -179,6 +180,7 @@ export default function ProfilePage({ user, signingOut, onLogout, onBack }) {
         <div className="profile-column">
           <ProfileStatistics profile={profile} />
           {actions}
+          <MatchHistory key={token} token={token} />
         </div>
       </div>
     </section>

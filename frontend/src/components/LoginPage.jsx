@@ -9,7 +9,7 @@ function loginRequest(credentials, signal) {
   return login(credentials, signal);
 }
 
-export default function LoginPage({ onLogin, goRegister }) {
+export default function LoginPage({ onLogin, goRegister, goForgot }) {
   const [tab, setTab] = useState("email");
   const { submit, pending, error, setError } = useAuthSubmit(loginRequest, onLogin);
   const [identifier, setIdentifier] = useState("");
@@ -65,10 +65,13 @@ export default function LoginPage({ onLogin, goRegister }) {
               {pending ? "Выполняется вход…" : "Войти"}
             </button>
           </form>
-          <p className="foot">
-            Нет аккаунта?{" "}
-            <button className="link" type="button" onClick={goRegister} disabled={pending}>Зарегистрироваться</button>
-          </p>
+          <div className="foot auth-link-row">
+            <span>
+              Нет аккаунта?{" "}
+              <button className="link" type="button" onClick={goRegister} disabled={pending}>Зарегистрироваться</button>
+            </span>
+            <button className="link" type="button" onClick={() => goForgot(identifier)} disabled={pending}>Забыли пароль?</button>
+          </div>
         </>
       ) : (
         <form onSubmit={submitGuest} noValidate aria-busy={pending}>

@@ -12,28 +12,56 @@ from app.models.game import GameStatus
 from app.schemas.lobby import LobbyResultsDto, PlayerRoundResult, RoundScores, ScoredWord
 from app.services.lobby_auction import close_lot_group, inventory, open_lot_group
 from app.services.lobby_state import Lobby, Rematch, Round
+from app.services.match_reports import final_report, round_report
 from app.services.statistics import record_match
 
 
 logger = logging.getLogger(__name__)
 
 
-def round_letters(words: list[str]) -> list[str]:
-    limit = max(settings.game_letters_per_auction, min(map(len, words)))
+def round_letters(words: list[str], player_count: int) -> list[str]:
+    candidates = sorted(set(words), key=lambda word: (len(word), word))
+    limit = max(settings.game_letters_per_auction, len(candidates[0]))
+    target_count = 0
+    available = limit
+    for word in candidates[:player_count]:
+        if len(word) > available:
+            break
+        available -= len(word)
+        target_count += 1
+
     letters = []
+    for remaining_targets in range(target_count, 0, -1):
+        remaining = limit - len(letters)
+        reserved_count = remaining_targets - 1
+        reserved = sum(map(len, candidates[:reserved_count]))
+        replacement = len(candidates[reserved_count])
+        # После выбора должно остаться место для остальных целых слов.
+        fitting = [
+            word for index, word in enumerate(candidates)
+            if reserved + (replacement if index < reserved_count else len(word)) <= remaining
+        ]
+        if target_count == 1:
+            longest = len(fitting[-1])
+            fitting = [word for word in fitting if len(word) == longest]
+        chosen = random.choice(fitting)
+        letters.extend(chosen)
+        candidates.remove(chosen)
+
     while len(letters) < limit:
         remaining = limit - len(letters)
         fitting = [word for word in words if len(word) <= remaining]
         if not fitting:
             letters.extend(random.choices("".join(words), k=remaining))
             break
-        letters.extend(fitting[0] if not letters else random.choice(fitting))
+        letters.extend(random.choice(fitting))
     random.shuffle(letters)
     return letters
 
 
 def start_round(lobby: Lobby, number: int, now: datetime) -> None:
-    round_ = Round(number, round_letters(lobby.words))
+    player_count = sum(player.actor_key is not None for player in lobby.players)
+    round_ = Round(number, round_letters(lobby.words, max(2, player_count)))
     open_lot_group(round_, now, lobby.settings.auction_group_seconds)
     lobby.round = round_
     lobby.status = GameStatus.AUCTION
@@ -88,6 +116,7 @@ async def complete_building(lobby: Lobby, round_: Round, now: datetime) -> bool:
         ):
             return False
         round_.results = score_round(lobby, round_, final)
+        round_.completed_at = now
 
     if final:
         if round_.stats_retry_at is not None and now < round_.stats_retry_at:
@@ -98,11 +127,12 @@ async def complete_building(lobby: Lobby, round_: Round, now: datetime) -> bool:
             for result in round_.results.players if result.player_id in accounts
         }
         winners = {accounts[player_id] for player_id in round_.results.winner_ids if player_id in accounts}
+        report = final_report(lobby, round_, round_report(lobby, round_))
         try:
             async with asyncio.timeout(3):
-                await record_match(lobby.match_id, scores, winners)
+                await record_match(lobby.match_id, scores, winners, report)
         except (SQLAlchemyError, OSError, TimeoutError):
-            logger.exception("Could not save final scores for room %s", lobby.code)
+            logger.exception("Не удалось сохранить итоги партии %s", lobby.code)
             round_.stats_retry_at = datetime.now(timezone.utc) + timedelta(seconds=3)
             return False
         lobby.finished_at = datetime.now(timezone.utc)
@@ -113,6 +143,7 @@ async def complete_building(lobby: Lobby, round_: Round, now: datetime) -> bool:
         lobby.status = GameStatus.FINISHED
         round_.phase_ends_at = None
     else:
+        lobby.round_reports.append(round_report(lobby, round_))
         lobby.status = GameStatus.ROUND_RESULTS
         round_.phase_ends_at = now + timedelta(seconds=settings.game_results_seconds)
     lobby.total_points = {result.player_id: result.total_points for result in round_.results.players}

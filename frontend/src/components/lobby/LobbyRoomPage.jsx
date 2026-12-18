@@ -85,10 +85,10 @@ export default function LobbyRoomPage({ token, query, onBack, onRematch }) {
     return result;
   });
   const footerActions = (
-    <>
-      <button className="btn btn-soft" type="button" onClick={onBack}>Вернуться в лобби</button>
+    <div className="navigation-actions" role="group" aria-label="Действия в партии">
+      <button className="btn btn-return" type="button" onClick={onBack}>Вернуться в лобби</button>
       <button className="btn btn-danger" type="button" disabled={pending} onClick={leaveRoom}>Выйти из партии</button>
-    </>
+    </div>
   );
 
   return (
@@ -113,27 +113,29 @@ export default function LobbyRoomPage({ token, query, onBack, onRematch }) {
             onSubmit={(words) => act(() => lobbyService.submitWords(lobby.code, token, lobby.currentRound, words))} />}
           {lobby.results && <RoundResultsPanel key={lobby.currentRound} results={lobby.results}
             playerId={player.id} finished={finished} pending={pending} rematch={lobby.rematch}
-            code={lobby.code} players={lobby.players} onReplay={replay} onExit={leaveRoom}
+            code={lobby.code} token={token} players={lobby.players} onReplay={replay} onExit={leaveRoom}
             onNext={isCreator && lobby.status === "ROUND_RESULTS"
               ? () => act(() => lobbyService.nextRound(lobby.code, token, lobby.currentRound)) : undefined} />}
           {!auction && error && <p className="form-error" role="alert">{error}</p>}
           <section className="panel players-panel" aria-labelledby="players-title"><h2 id="players-title">Игроки</h2>
-            <table className="data-table players-table"><thead><tr><th>Имя</th><th>Роль</th><th>{waiting ? "Состояние" : "Баланс"}</th><th><span className="visually-hidden">Действия</span></th></tr></thead>
-              <tbody>{lobby.players.map((item) => <tr key={item.id}>
-                <td className={item.id === player.id ? "current-player" : ""}>
-                  <PlayerLink code={lobby.code} playerId={item.id} nick={item.nick} avatarUrl={item.avatarUrl} />
-                </td>
-                <td className="muted">{item.id === lobby.creatorId ? "Создатель" : "Игрок"}</td>
-                <td className={waiting && item.ready && !item.left ? "ready-status" : "muted"}>
-                  {item.left ? "Покинул партию" : waiting ? (item.ready ? "Готов" : "Не готов") : formatCoins(item.balance)}
-                </td>
-                <td className="table-action">{waiting && isCreator && item.id !== player.id && (
-                  <button className="btn" disabled={pending}
-                    onClick={() => act(() => lobbyService.removePlayer(lobby.code, token, item.id))}
-                    aria-label={`Исключить игрока ${item.nick}`}>Исключить</button>
-                )}</td>
-              </tr>)}</tbody>
-            </table>
+            <div className="table-scroll" role="region" aria-label="Список игроков" tabIndex={0}>
+              <table className="data-table players-table"><thead><tr><th>Имя</th><th>Роль</th><th>{waiting ? "Состояние" : "Баланс"}</th><th><span className="visually-hidden">Действия</span></th></tr></thead>
+                <tbody>{lobby.players.map((item) => <tr key={item.id}>
+                  <td className={item.id === player.id ? "current-player" : ""}>
+                    <PlayerLink code={lobby.code} playerId={item.id} nick={item.nick} avatarUrl={item.avatarUrl} />
+                  </td>
+                  <td className="muted">{item.id === lobby.creatorId ? "Создатель" : "Игрок"}</td>
+                  <td className={waiting && item.ready && !item.left ? "ready-status" : "muted"}>
+                    {item.left ? "Покинул партию" : waiting ? (item.ready ? "Готов" : "Не готов") : formatCoins(item.balance)}
+                  </td>
+                  <td className="table-action">{waiting && isCreator && item.id !== player.id && (
+                    <button className="btn" disabled={pending}
+                      onClick={() => act(() => lobbyService.removePlayer(lobby.code, token, item.id))}
+                      aria-label={`Исключить игрока ${item.nick}`}>Исключить</button>
+                  )}</td>
+                </tr>)}</tbody>
+              </table>
+            </div>
           </section>
           {waiting ? (
             <section className="panel readiness-panel" aria-label="Готовность к партии">

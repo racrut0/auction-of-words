@@ -1,4 +1,5 @@
 import useCountdown, { formatTime } from "../../hooks/useCountdown.js";
+import MatchReportButton from "../MatchReportButton.jsx";
 import PlayerLink from "./PlayerLink.jsx";
 
 const score = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 });
@@ -25,7 +26,7 @@ function FinalActions({ rematch, playerId, pending, onReplay, onExit }) {
   );
 }
 
-export default function RoundResultsPanel({ results, players, code, playerId, finished, pending, rematch, onNext, onReplay, onExit }) {
+export default function RoundResultsPanel({ results, players, code, token, playerId, finished, pending, rematch, onNext, onReplay, onExit }) {
   const seconds = useCountdown(results.endsAt, results.serverTime);
   const own = results.players.find((player) => player.playerId === playerId);
   const winners = results.players.filter((player) => results.winnerIds.includes(player.playerId));
@@ -36,6 +37,7 @@ export default function RoundResultsPanel({ results, players, code, playerId, fi
     <section className="panel" aria-labelledby="results-title">
       <div className="panel-toolbar">
         <h2 id="results-title">{finished ? "Итоги партии" : "Результаты раунда"}</h2>
+        {finished && results.reportId && <MatchReportButton token={token} matchId={results.reportId} code={code} />}
         {!finished && <span className="auction-clock" role="timer">
           Следующий раунд через <strong>{formatTime(seconds)}</strong>
         </span>}
@@ -45,7 +47,7 @@ export default function RoundResultsPanel({ results, players, code, playerId, fi
       </p>}
       {!finished && first && <p className="stage-caption">Первое завершение: {first.nick} (+10)</p>}
       {finished && <p className="stage-caption">Итог включает очки за раунды и бонус за оставшиеся монеты</p>}
-      <div className="results-table-scroll">
+      <div className="table-scroll results-table-scroll" role="region" aria-label="Таблица очков" tabIndex={0}>
         <table className={`data-table results-table${finished ? " final-scores-table" : ""}`}>
           <thead><tr>
             <th>Игрок</th>{!finished && <th>Слова</th>}

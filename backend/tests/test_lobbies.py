@@ -1,15 +1,19 @@
 import asyncio
+from collections import Counter
 from datetime import datetime, timedelta
 from io import BytesIO
+from itertools import combinations
+from random import Random
 
 from PIL import Image
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import settings
-from app.services import lobbies, lobby_rounds
+from app.services import lobbies, lobby_rounds, match_reports
 from app.services.lobby_auction import LOTS_PER_GROUP
 from app.services.lobbies import advance_due_rooms
 from app.services.statistics import record_match
+from app.util.word_bank import DEFAULT_WORDS
 
 
 async def guest(client, nick):
@@ -349,6 +353,7 @@ async def test_round_scores_unique_word_unused_letter_and_final_balance(client, 
 
     room = (await submit(client, url, player, [])).json()
     assert room["status"] == "ROUND_RESULTS"
+    assert room["results"]["reportId"] is None
     score = room["results"]["players"][0]
     assert score["words"] == [{"word": "КОТ", "points": 18, "unique": True}]
     assert (score["firstBonus"], score["letterPenalty"], score["roundPoints"], score["totalPoints"]) == (10, 2, 26, 26)
@@ -375,6 +380,13 @@ async def test_round_scores_unique_word_unused_letter_and_final_balance(client, 
         {"number": 2, "points": {host_id: 0, player_id: 0}},
     ]
     assert not await advance_due_rooms()
+    report_id = room["results"]["reportId"]
+    report_url = f"/api/match-reports/{report_id}"
+    report = (await client.get(report_url, headers=host)).raise_for_status()
+    assert report.headers["content-type"].startswith("text/plain")
+    assert "Раунд 1" in report.text and "КОТ (+18)" in report.text and "Раунд 2" in report.text
+    assert "65.5 очков" in report.text
+    assert (settings.match_reports_dir / f"{report_id}.txt").read_bytes() == report.content
     (await client.delete(f"{url}/players/me", headers=host)).raise_for_status()
     assert (await create_lobby(client, host)).status_code == 201
     assert (await client.get(url, headers=player)).raise_for_status().json()["results"] == room["results"]
@@ -407,6 +419,64 @@ async def test_lots_are_shuffled_with_a_complete_word(client, monkeypatch):
     monkeypatch.setattr(lobby_rounds.random, "shuffle", list.reverse)
     _, _, _, room = await start_auction(client, words=["КРУГ"])
     assert [lot["letter"] for lot in room["auction"]["lots"]] == list("ГУРК")
+
+
+async def test_default_letters_fit_four_distinct_words_and_vary(monkeypatch):
+    monkeypatch.setattr(settings, "game_letters_per_auction", 16)
+    sequences = set()
+    for seed in range(12):
+        monkeypatch.setattr(lobby_rounds, "random", Random(seed))
+        letters = lobby_rounds.round_letters(list(DEFAULT_WORDS), 4)
+        sequences.add(tuple(letters))
+        assert len(letters) == 16
+        supply = Counter(letters)
+        possible = [word for word in DEFAULT_WORDS if not Counter(word) - supply]
+        assert any(not Counter("".join(words)) - supply for words in combinations(possible, 4))
+    assert len(sequences) == 12
+
+
+async def test_report_available_only_to_participants_after_room_expires(client, monkeypatch):
+    host = await account(client, "alice")
+    player, outsider = await asyncio.gather(guest(client, "Лис"), guest(client, "Лис"))
+    url, room = await finish_match(client, monkeypatch, host, player)
+    result = (await client.get(url, headers=host)).raise_for_status().json()
+    report_id = result["results"]["reportId"]
+    lobbies.rooms[room["code"]].finished_at -= timedelta(seconds=settings.game_summary_seconds + 1)
+    assert await advance_due_rooms() == 1
+    assert (await client.get(url, headers=host)).status_code == 404
+    report_url = f"/api/match-reports/{report_id}"
+
+    for participant in (host, player):
+        history = (await client.get("/api/match-reports", headers=participant)).raise_for_status().json()
+        assert [report["id"] for report in history["reports"]] == [report_id]
+        text = (await client.get(report_url, headers=participant)).raise_for_status().text
+        assert "Аукцион слов" in text and "Лис" in text
+    assert (await client.get("/api/match-reports", headers=outsider)).json()["reports"] == []
+    assert (await client.get(report_url, headers=outsider)).status_code == 404
+    assert (await client.get(report_url)).status_code == 401
+
+
+async def test_report_write_failure_retries_without_duplicate_statistics(client, monkeypatch):
+    monkeypatch.setattr(settings, "game_letters_per_auction", 4)
+    host, player = await asyncio.gather(account(client, "alice"), guest(client, "Лис"))
+    url, _, _, room = await start_auction(client, players=(host, player), rounds=1)
+    await finish_auction(client, url, host, room)
+    original_write = match_reports.write_report
+
+    def fail_write(*args):
+        raise OSError("test disk outage")
+
+    monkeypatch.setattr(match_reports, "write_report", fail_write)
+    (await submit(client, url, host, [])).raise_for_status()
+    assert (await submit(client, url, player, [])).raise_for_status().json()["status"] == "BUILDING"
+    assert (await client.get("/api/match-reports", headers=host)).json()["reports"] == []
+    assert (await client.get("/api/profile", headers=host)).json()["gamesPlayed"] == 0
+
+    monkeypatch.setattr(match_reports, "write_report", original_write)
+    lobbies.rooms[room["code"]].round.stats_retry_at = lobbies.server_now()
+    assert await advance_due_rooms() == 1
+    assert (await client.get("/api/profile", headers=host)).json()["gamesPlayed"] == 1
+    assert len(list(settings.match_reports_dir.glob("*.txt"))) == 1
 
 
 async def test_profile_counts_tie_once_after_room_expires(client, monkeypatch):

@@ -11,6 +11,7 @@ from app.schemas.lobby import LobbyResultsDto, LobbySettings, RoundScores
 class Player:
     id: int
     actor_key: str | None
+    participant_key: str
     account_id: int | None
     nick: str
     balance: int
@@ -38,6 +39,7 @@ class Round:
     lots: list[Lot] = field(default_factory=list)
     submissions: dict[int, list[str]] = field(default_factory=dict)
     results: LobbyResultsDto | None = None
+    completed_at: datetime | None = None
     stats_retry_at: datetime | None = None
 
 
@@ -64,6 +66,7 @@ class Lobby:
     round: Round | None = None
     total_points: dict[int, float] = field(default_factory=dict)
     round_scores: list[RoundScores] = field(default_factory=list)
+    round_reports: list[str] = field(default_factory=list)
     finished_at: datetime | None = None
     rematch: Rematch | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)

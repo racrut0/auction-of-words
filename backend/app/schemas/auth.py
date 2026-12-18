@@ -47,10 +47,14 @@ class ForgotPasswordResponse(CamelModel):
     token: str | None
 
 
+class PasswordRecoveryResponse(CamelModel):
+    message: str
+
+
 class ConfirmEmailRequest(CamelModel):
     token: str | None = None
 
 
 class ResetPasswordRequest(CamelModel):
-    token: str | None = None
-    password: str | None = None
+    token: str | None = Field(default=None, max_length=128)
+    password: str | None = Field(default=None, max_length=64)

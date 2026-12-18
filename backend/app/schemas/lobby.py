@@ -1,6 +1,7 @@
 import re
 from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
 from pydantic import Field, field_validator
 
@@ -133,6 +134,7 @@ class LobbyResultsDto(CamelModel):
     players: list[PlayerRoundResult]
     winner_ids: list[int]
     round_scores: list[RoundScores] = Field(default_factory=list)
+    report_id: UUID | None = None
     ends_at: datetime | None = None
     server_time: datetime | None = None
 

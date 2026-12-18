@@ -13,6 +13,7 @@ from app.models.lobby_round import LobbyRound
 from app.models.statistics import PlayerStats, RecordedMatch
 from app.models.user import User
 from app.schemas.profile import ProfileStats
+from app.services.match_reports import CompletedMatchReport, store_report
 
 
 async def profile_stats(session: AsyncSession, user_id: int | None) -> ProfileStats:
@@ -57,10 +58,14 @@ async def store_match(
         ))
 
 
-async def record_match(match_id: UUID, scores: dict[int, float], winners: set[int]) -> None:
-    if scores:
+async def record_match(
+    match_id: UUID, scores: dict[int, float], winners: set[int], report: CompletedMatchReport | None = None,
+) -> None:
+    if scores or report is not None:
         async with SessionLocal.begin() as session:
             await store_match(session, match_id, scores, winners)
+            if report is not None:
+                await store_report(session, match_id, report)
 
 
 async def import_old_statistics(session: AsyncSession, tables: Set[str]) -> None:

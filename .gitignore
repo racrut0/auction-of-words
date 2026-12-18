@@ -19,6 +19,7 @@ htmlcov/
 .pgdata/
 *.db
 *.db-journal
+/backend/match-reports/
 
 # Node
 node_modules/

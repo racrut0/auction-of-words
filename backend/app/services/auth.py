@@ -1,6 +1,7 @@
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,13 +9,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.errors import ServiceError
 from app.core.security import create_access_token, hash_password, verify_password
 from app.models.user import Role, User
-from app.schemas.auth import AuthRequest, AuthResponse, ForgotPasswordResponse
+from app.schemas.auth import AuthRequest, AuthResponse, ForgotPasswordResponse, PasswordRecoveryResponse
 from app.schemas.profile import ProfileDto
 from app.services.avatars import avatar_url
 from app.services.statistics import profile_stats
 
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 RESET_TOKEN_MINUTES = 15
+RESET_REQUEST_COOLDOWN = timedelta(minutes=1)
 
 
 def normalize_email(email: str | None) -> str | None:
@@ -121,36 +123,44 @@ async def resend_confirmation(session: AsyncSession, email: str | None) -> Forgo
     return ForgotPasswordResponse(message="Письмо отправлено повторно", token=token)
 
 
-async def forgot_password(session: AsyncSession, email: str | None) -> ForgotPasswordResponse:
+async def forgot_password(session: AsyncSession, email: str | None) -> tuple[str, str] | None:
     normalized = normalize_email(email)
-    if normalized is None:
-        raise ServiceError("Укажите e-mail", status_code=400)
+    if normalized is None or len(normalized) > 128 or not EMAIL_PATTERN.match(normalized):
+        raise ServiceError("Введите корректный e-mail", status_code=400)
 
-    user = await _find_by_email(session, normalized)
-    if user is None:
-        return ForgotPasswordResponse(
-            message="Если такой e-mail зарегистрирован, ссылка для смены пароля отправлена",
-            token=None,
-        )
-
-    token = new_token()
-    user.reset_token = token
-    user.reset_token_expires_at = datetime.now(timezone.utc) + timedelta(
-        minutes=RESET_TOKEN_MINUTES
+    user = await session.scalar(
+        select(User).where(User.email == normalized).with_for_update()
     )
+    if user is None:
+        return None
+
+    now = datetime.now(timezone.utc)
+    lifetime = timedelta(minutes=RESET_TOKEN_MINUTES)
+    if user.reset_token_expires_at is not None:
+        if user.reset_token_expires_at > now + lifetime - RESET_REQUEST_COOLDOWN:
+            return None
+
+    token = secrets.token_urlsafe(32)
+    user.reset_token = sha256(token.encode("ascii")).hexdigest()
+    user.reset_token_expires_at = now + lifetime
     await session.commit()
-    return ForgotPasswordResponse(message="Ссылка для смены пароля сформирована", token=token)
+    return normalized, token
 
 
 async def reset_password(
     session: AsyncSession, token: str | None, password: str | None
-) -> ForgotPasswordResponse:
+) -> PasswordRecoveryResponse:
     if token is None or not token.strip():
         raise ServiceError("Токен смены пароля не указан", status_code=400)
-    if password is None or not 4 <= len(password) <= 64:
-        raise ServiceError("Пароль должен быть от 4 до 64 символов", status_code=400)
+    if password is None or not 6 <= len(password) <= 64:
+        raise ServiceError("Пароль должен быть от 6 до 64 символов", status_code=400)
+    if len(password.encode("utf-8")) > 72:
+        raise ServiceError("Пароль слишком длинный. Сократите его", status_code=400)
 
-    user = await session.scalar(select(User).where(User.reset_token == token.strip()))
+    token_hash = sha256(token.strip().encode("utf-8")).hexdigest()
+    user = await session.scalar(
+        select(User).where(User.reset_token == token_hash).with_for_update()
+    )
     if user is None:
         raise ServiceError("Ссылка смены пароля недействительна", status_code=400)
 
@@ -166,7 +176,7 @@ async def reset_password(
     user.reset_token = None
     user.reset_token_expires_at = None
     await session.commit()
-    return ForgotPasswordResponse(message="Пароль изменён", token=None)
+    return PasswordRecoveryResponse(message="Пароль изменён")
 
 
 async def change_email(session: AsyncSession, user: User, email: str | None) -> ForgotPasswordResponse:
@@ -176,6 +186,7 @@ async def change_email(session: AsyncSession, user: User, email: str | None) -> 
     if not EMAIL_PATTERN.match(normalized):
         raise ServiceError("Некорректный e-mail", status_code=400)
 
+    await session.refresh(user, with_for_update=True)
     other = await _find_by_email(session, normalized)
     if other is not None and other.id != user.id:
         raise ServiceError("Этот e-mail уже используется", status_code=400)
@@ -184,6 +195,8 @@ async def change_email(session: AsyncSession, user: User, email: str | None) -> 
     user.email = normalized
     user.email_confirmed = False
     user.confirmation_token = token
+    user.reset_token = None
+    user.reset_token_expires_at = None
     await session.commit()
     return ForgotPasswordResponse(message="E-mail изменён, нужно подтверждение", token=token)
 

@@ -87,7 +87,8 @@ def add_player(lobby: Lobby, actor: LobbyIdentity, avatar_url: str | None = None
     if actor.key in memberships:
         raise ServiceError("Сначала нужно выйти из текущей партии")
     player = Player(
-        next(player_ids), actor.key, actor.account_id, actor.nick, lobby.settings.starting_coins, avatar_url=avatar_url
+        next(player_ids), actor.key, actor.key, actor.account_id, actor.nick, lobby.settings.starting_coins,
+        avatar_url=avatar_url,
     )
     lobby.players.append(player)
     memberships[actor.key] = lobby.code
@@ -124,6 +125,7 @@ def room_view(lobby: Lobby, member: Player) -> LobbyRoom:
             "ends_at": round_.phase_ends_at,
             "server_time": now if round_.phase_ends_at else None,
             "round_scores": lobby.round_scores if lobby.status == GameStatus.FINISHED else [],
+            "report_id": lobby.match_id if lobby.status == GameStatus.FINISHED else None,
         })
         if lobby.status == GameStatus.FINISHED:
             room.rematch = rematch_view(lobby, member, memberships.get(member.actor_key), now)
